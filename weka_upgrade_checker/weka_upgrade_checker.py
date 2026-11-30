@@ -134,7 +134,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.13.15"
+pg_version = "1.13.16"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -471,6 +471,51 @@ ClusterCheckResults = namedtuple(
 )
 
 
+CLI_OVERVIEW_URL = "https://docs.weka.io/5.1/getting-started-with-weka/weka-cli-overview"
+BREAKING_CHANGES_URL = "https://docs.weka.io/operation-guide/upgrading-weka-versions/breaking-changes"
+# Cumulative: every entry with source < version <= target is reported.
+BREAKING_CHANGES = {
+    "6.0": "Several NFS CLI subcommands, NFS API role requirements, and JSON output keys have changed.",
+    "6.1": "Replication API status fields, the cluster-link state, and the tenant_context_switch "
+           "permission (now tenant_assume) have changed.",
+}
+
+
+def major_version_upgrade_check(weka_version, target_version):
+    """Warn about known behavioral changes and the CLI change when the upgrade crosses a major version."""
+    source = _parse_sw_version(weka_version)
+    target = _parse_sw_version(target_version)
+    if source is None or target is None:
+        return
+
+    INFO("CHECKING FOR KNOWN BEHAVIORAL CHANGES")
+    crosses_major = target.major > source.major
+    to_5_1 = (target.major, target.minor) == (5, 1) and source < V("5.1")
+    if crosses_major:
+        WARN(
+            f"Major version upgrade {source.major}.x -> {target.major}.x: check the release notes for "
+            f"known behavioral changes before upgrading"
+        )
+    if source.major < 6 <= target.major:
+        WARN(
+            "WEKA 6 is the first version where the default CLI changes from the traditional `weka` CLI "
+            "to the new CLI, with new API calls and other changes"
+        )
+    changes = [
+        (version, change)
+        for version, change in BREAKING_CHANGES.items()
+        if source < V(version) <= target
+    ]
+    for version, change in changes:
+        WARN(f"Known behavioral changes in {version}: {change}")
+    if target.major >= 6 and (crosses_major or changes):
+        ECHO(f"Known behavioral changes: {BREAKING_CHANGES_URL}")
+    elif to_5_1:
+        ECHO(f"WEKA CLI overview: {CLI_OVERVIEW_URL}")
+    elif not crosses_major:
+        GOOD("Upgrade does not cross a major version")
+
+
 def weka_cluster_checks(target_version):
     INFO("VERIFYING WEKA AGENT STATUS")
     weka_agent_service = subprocess.call(
@@ -566,6 +611,8 @@ def weka_cluster_checks(target_version):
     if V(target_version) <= V(weka_version):
         BAD(f"Target version {target_version} should be higher than cluster version {weka_version}, cannot continue")
         sys.exit(1)
+
+    major_version_upgrade_check(weka_version, target_version)
 
     class Machine:
         def __init__(self, machine_json):
