@@ -553,6 +553,115 @@ def major_version_upgrade_check(weka_version, target_version):
         GOOD("Upgrade does not cross a major version")
 
 
+def check_open_upgrade_phase(weka_info):
+    INFO("CHECKING FOR AN UNFINISHED UPGRADE")
+    upgrade_info = weka_info.get("upgrade_info")
+    if not isinstance(upgrade_info, dict):
+        GOOD("This release does not report upgrade phases; skipped")
+        return
+    phase = upgrade_info.get("upgrade_phase")
+    if not phase:
+        GOOD("No upgrade phase is open")
+        return
+    BAD(
+        f"An earlier upgrade is still open in its {phase} phase "
+        f"({upgrade_info.get('upgraded_containers')}/{upgrade_info.get('total_containers')} containers upgraded). "
+        "Finish or abort it before starting a new upgrade."
+    )
+
+
+# Overrides that P1 upgrade incidents traced to being left set (WEKAPP-695636, WEKAPP-360074).
+HARMFUL_OVERRIDES = {
+    "dont_change_quorum": "stops the leader from changing quorum while containers restart",
+    "bucket_rebalancer_disabled": "disables the bucket rebalancer",
+    "bucket_rebalancer_disabled_single_bucket": "disables the bucket rebalancer for a bucket",
+    "config.service.dump_config_root.interval": "its units differ between releases; the value may mean something else on the target",
+}
+
+
+def _override_off(value):
+    return str(value).strip().lower() in ("false", "0", "no", "off")
+
+
+def harmful_overrides(overrides):
+    """(key, reason) for each enabled override that should not be left set during an upgrade."""
+    found = []
+    for override in overrides:
+        if override.get("enabled") is False:
+            continue
+        key = override.get("key")
+        if key in HARMFUL_OVERRIDES:
+            found.append((key, HARMFUL_OVERRIDES[key]))
+        elif key == "bucket_rebalancer_enabled" and _override_off(override.get("value")):
+            found.append((key, "disables the bucket rebalancer"))
+    return found
+
+
+def aborting_data_reduction_tasks(cluster_tasks):
+    # Seen as a stuck dataserv prepare in WEKAPP-686232.
+    return [
+        task for task in cluster_tasks
+        if task.get("type") == "DATA_REDUCTION" and "ABORTING" in str(task.get("state", "")).upper()
+    ]
+
+
+# raid.d SSD_EXHAUSTION_THRESHOLD: a bucket at 98% stops taking writes.
+BUCKET_FILL_LIMIT_PERCENT = 98
+
+
+def _bucket_fill_percent(bucket):
+    fill = bucket.get("fill_level_percent")
+    if fill is not None:
+        return float(fill)
+    raid = (bucket.get("fields") or {}).get("raid") or {}
+    writable_chunks = raid.get("writableChunks")
+    used = raid.get("usedWritableBlocks")
+    if not writable_chunks or used is None:
+        return None
+    return 100.0 * used / (writable_chunks << 15)
+
+
+def full_buckets(buckets):
+    """(bucket id, fill percent) for each bucket at or above the fill limit."""
+    rows = buckets.items() if isinstance(buckets, dict) else (
+        (_jget(b, "bucket_id", "id"), b) for b in buckets
+    )
+    found = []
+    for bucket_id, bucket in rows:
+        fill = _bucket_fill_percent(bucket)
+        if fill is not None and fill >= BUCKET_FILL_LIMIT_PERCENT:
+            found.append((bucket_id, round(fill, 1)))
+    return found
+
+
+def check_bucket_fill():
+    INFO("CHECKING BUCKET FILL LEVEL")
+    try:
+        buckets = json.loads(
+            subprocess.check_output(["weka", "cluster", "bucket", "-J"], stderr=subprocess.STDOUT)
+        )
+    except (subprocess.CalledProcessError, ValueError) as e:
+        WARN(f"Unable to read bucket fill levels ({e}); check `weka cluster bucket` manually")
+        return
+    full = full_buckets(buckets)
+    if not full:
+        GOOD(f"All buckets are below {BUCKET_FILL_LIMIT_PERCENT}% full")
+        return
+    BAD(
+        f"Buckets at or above {BUCKET_FILL_LIMIT_PERCENT}% full stop taking writes, and the upgrade "
+        "moves data between them. Free space or add capacity first (WEKAPP-693102)\n"
+    )
+    printlist([v for row in full for v in (row[0], f"{row[1]}%")], 2)
+
+
+def hosts_with_multiple_client_containers(client_hosts):
+    """{hostname: [container names]} for each client host running more than one container."""
+    by_host = defaultdict(list)
+    for host in client_hosts:
+        by_host[host.hostname].append(host.container)
+    return {name: containers for name, containers in by_host.items() if len(containers) > 1}
+
+
 def weka_cluster_checks(target_version):
     INFO("VERIFYING WEKA AGENT STATUS")
     weka_agent_service = subprocess.call(
@@ -851,6 +960,8 @@ def weka_cluster_checks(target_version):
             f"Multiple container versions detected: {', '.join(unique_versions)}. Upgrade is not possible until all container versions match."
         )
 
+    check_open_upgrade_phase(weka_info)
+
     INFO("Validating compute processes avg CPU utilization")
     spinner = Spinner("  Processing Data   ", color=colors.OKCYAN)
     spinner.start()
@@ -997,6 +1108,18 @@ def weka_cluster_checks(target_version):
             else:
                 GOOD(f"All client versions are within {min_client} - {target_version}")
 
+    INFO("CHECKING CLIENT HOSTS WITH MORE THAN ONE CONTAINER")
+    multi_container_clients = hosts_with_multiple_client_containers(client_hosts)
+    if not multi_container_clients:
+        GOOD("No client host runs more than one container")
+    else:
+        # weka local upgrade refuses these unless --all is given or every container is stateless.
+        WARN(
+            "These client hosts run more than one frontend container. Upgrade each host's containers together "
+            "with `weka local upgrade --all` (WEKAPP-629420)\n"
+        )
+        printlist([v for name, cs in multi_container_clients.items() for v in (name, ", ".join(map(str, cs)))], 2)
+
     INFO("VERIFYING WEKA PROCESS STATUS")
     weka_nodes = json.loads(subprocess.check_output(["weka", "cluster", "nodes", "-J"]))
     down_node = []
@@ -1128,6 +1251,8 @@ def weka_cluster_checks(target_version):
         # The NDU refuses to start with an unwritable drive (verifyAllDisksWritable).
         BAD(f"The following drives are active but not writable\n")
         printlist(active_unwritable_drives, 5)
+
+    check_bucket_fill()
 
     if V("4.0") <= V(weka_version) < V("4.2.1"):
         INFO("VERIFYING DRIVES CONFIGURATION")
@@ -1270,6 +1395,9 @@ def weka_cluster_checks(target_version):
     if override_list:
         printlist(override_list, 5)
 
+    for key, reason in harmful_overrides(manual_overrides):
+        WARN(f"Override {key} is set: it {reason}. Remove it before the upgrade unless WEKA Customer Success asked for it")
+
 
     # WEKAPP-578864
     try:
@@ -1306,6 +1434,12 @@ def weka_cluster_checks(target_version):
     else:
         WARN("There are active cluster tasks that should be considered before running the upgrade.")
         printlist(bg_task, 2)
+
+    for task in aborting_data_reduction_tasks(cluster_tasks):
+        BAD(
+            f"DATA_REDUCTION task {_jget(task, 'id', 'task_id')} is ABORTING. Wait until it has aborted "
+            "before the upgrade (WEKAPP-686232)"
+        )
 
     INFO("CHECKING FOR WEKA BLACKLISTED NODES")
     blacklist = []
