@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import tarfile
@@ -3912,7 +3913,9 @@ def cluster_summary():
 
 
 def write_json_results(path, target_version):
-    with open(path, "w") as f:
+    # Written to a temporary file and renamed, so a run killed mid-write leaves the previous document, not half of one.
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w") as f:
         json.dump({
             "checker_version": pg_version,
             "completed": run_completed,
@@ -3921,6 +3924,18 @@ def write_json_results(path, target_version):
             "summary": {"pass": num_good, "warn": num_warn, "fail": num_bad},
             "checks": check_results,
         }, f, indent=2)
+    os.replace(tmp_path, path)
+
+
+def exit_on_signal(path, target_version):
+    """atexit does not run on a signal, so write the results here, then exit as the signal would have."""
+    def handler(signum, frame):
+        try:
+            write_json_results(path, target_version)
+        finally:
+            os._exit(128 + signum)
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, handler)
 
 
 def finish():
@@ -4500,18 +4515,19 @@ def main():
     )
     parser.add_argument("--dude", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.version:
+        print("WEKA upgrade checker version: %s" % pg_version)
+        sys.exit(0)
+
     global json_output_path
     json_output_path = args.json_output
     if json_output_path:
         # Early failures exit from inside the checks, so the file is written on every exit, not from finish().
-        # Removing an old one first, before anything can exit, keeps an earlier run's pass from being read as this one's.
-        if os.path.exists(json_output_path):
-            os.remove(json_output_path)
+        # An incomplete document replaces an old one first, before anything can exit: an earlier run's pass is
+        # never read as this one's, and a run killed with SIGKILL still leaves a file that says it did not finish.
+        write_json_results(json_output_path, args.target_version)
         atexit.register(write_json_results, json_output_path, args.target_version)
-
-    if args.version:
-        print("WEKA upgrade checker version: %s" % pg_version)
-        sys.exit(0)
+        exit_on_signal(json_output_path, args.target_version)
 
     if not args.target_version:
         parser.error("--target-version is required.")
