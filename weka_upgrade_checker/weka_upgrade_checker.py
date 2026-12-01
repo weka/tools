@@ -134,7 +134,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.13.16"
+pg_version = "1.13.17"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -1606,6 +1606,10 @@ def weka_cluster_checks(target_version):
     #  pre-migration cluster's running binary does not emit this field in
     #  `weka org -J`, so its presence is a definitive signal that the migration
     #  has already been applied on this cluster.
+    #
+    #  Updated 2026-12-01: targets >= 5.1.31 clear enforcement during the
+    #  migration on tenants that own no network space (WEKAPP-641112), so only
+    #  older targets get the WARN.
     if multi_org and V(target_version) >= V("5.1.0"):
         INFO("CHECKING ORGANIZATION TO TENANT MIGRATION (MOUNT NETSPACE ACCESS)")
         migration_done = any("enforce_mount_netspace_access" in o for o in orgs)
@@ -1613,6 +1617,15 @@ def weka_cluster_checks(target_version):
             GOOD(
                 "Organizations were already migrated to tenants; no mount network-space "
                 "action is required for this upgrade."
+            )
+        elif V(target_version) >= V("5.1.31"):
+            # From 5.1.31 the migration clears enforcement on every non-root
+            # tenant that owns no network space (WEKAPP-641112). Tenants that
+            # own a network space stay enforced, which is intended.
+            GOOD(
+                "Organizations are migrated to tenants during this upgrade. Mount network-space "
+                "access enforcement is disabled automatically on tenants that own no network "
+                "space; tenants that own a network space keep it enabled."
             )
         else:
             WARN(
