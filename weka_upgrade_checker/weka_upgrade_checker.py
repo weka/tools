@@ -136,7 +136,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.13.21"
+pg_version = "1.13.22"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -597,12 +597,9 @@ def harmful_overrides(overrides):
     return found
 
 
-def aborting_data_reduction_tasks(cluster_tasks):
-    # Seen as a stuck dataserv prepare in WEKAPP-686232.
-    return [
-        task for task in cluster_tasks
-        if task.get("type") == "DATA_REDUCTION" and "ABORTING" in str(task.get("state", "")).upper()
-    ]
+def aborting_tasks(cluster_tasks):
+    # A DATA_REDUCTION task stuck in ABORTING blocked the dataserv prepare in WEKAPP-686232.
+    return [task for task in cluster_tasks if "ABORTING" in str(task.get("state", "")).upper()]
 
 
 # raid.d SSD_EXHAUSTION_THRESHOLD: a bucket at 98% stops taking writes.
@@ -622,16 +619,18 @@ def _bucket_fill_percent(bucket):
 
 
 def full_buckets(buckets):
-    """(bucket id, fill percent) for each bucket at or above the fill limit."""
+    """(full, unmeasured): (bucket id, fill percent) at or above the fill limit, and the ids whose fill could not be read."""
     rows = buckets.items() if isinstance(buckets, dict) else (
         (_jget(b, "bucket_id", "id"), b) for b in buckets
     )
-    found = []
+    found, unmeasured = [], []
     for bucket_id, bucket in rows:
         fill = _bucket_fill_percent(bucket)
-        if fill is not None and fill >= BUCKET_FILL_LIMIT_PERCENT:
+        if fill is None:
+            unmeasured.append(bucket_id)
+        elif fill >= BUCKET_FILL_LIMIT_PERCENT:
             found.append((bucket_id, round(fill, 1)))
-    return found
+    return found, unmeasured
 
 
 def check_bucket_fill():
@@ -643,23 +642,21 @@ def check_bucket_fill():
     except (subprocess.CalledProcessError, ValueError) as e:
         WARN(f"Unable to read bucket fill levels ({e}); check `weka cluster bucket` manually")
         return
-    full = full_buckets(buckets)
+    full, unmeasured = full_buckets(buckets)
+    if unmeasured:
+        WARN(
+            f"Could not read the fill level of {len(unmeasured)} bucket(s); check `weka cluster bucket` manually "
+            f"for any at or above {BUCKET_FILL_LIMIT_PERCENT}%"
+        )
     if not full:
-        GOOD(f"All buckets are below {BUCKET_FILL_LIMIT_PERCENT}% full")
+        if not unmeasured:
+            GOOD(f"All buckets are below {BUCKET_FILL_LIMIT_PERCENT}% full")
         return
     BAD(
         f"Buckets at or above {BUCKET_FILL_LIMIT_PERCENT}% full stop taking writes, and the upgrade "
         "moves data between them. Free space or add capacity first (WEKAPP-693102)\n"
     )
     printlist([v for row in full for v in (row[0], f"{row[1]}%")], 2)
-
-
-def hosts_with_multiple_client_containers(client_hosts):
-    """{hostname: [container names]} for each client host running more than one container."""
-    by_host = defaultdict(list)
-    for host in client_hosts:
-        by_host[host.hostname].append(host.container)
-    return {name: containers for name, containers in by_host.items() if len(containers) > 1}
 
 
 def weka_cluster_checks(target_version):
@@ -1108,18 +1105,6 @@ def weka_cluster_checks(target_version):
             else:
                 GOOD(f"All client versions are within {min_client} - {target_version}")
 
-    INFO("CHECKING CLIENT HOSTS WITH MORE THAN ONE CONTAINER")
-    multi_container_clients = hosts_with_multiple_client_containers(client_hosts)
-    if not multi_container_clients:
-        GOOD("No client host runs more than one container")
-    else:
-        # weka local upgrade refuses these unless --all is given or every container is stateless.
-        WARN(
-            "These client hosts run more than one frontend container. Upgrade each host's containers together "
-            "with `weka local upgrade --all` (WEKAPP-629420)\n"
-        )
-        printlist([v for name, cs in multi_container_clients.items() for v in (name, ", ".join(map(str, cs)))], 2)
-
     INFO("VERIFYING WEKA PROCESS STATUS")
     weka_nodes = json.loads(subprocess.check_output(["weka", "cluster", "nodes", "-J"]))
     down_node = []
@@ -1435,9 +1420,9 @@ def weka_cluster_checks(target_version):
         WARN("There are active cluster tasks that should be considered before running the upgrade.")
         printlist(bg_task, 2)
 
-    for task in aborting_data_reduction_tasks(cluster_tasks):
+    for task in aborting_tasks(cluster_tasks):
         BAD(
-            f"DATA_REDUCTION task {_jget(task, 'id', 'task_id')} is ABORTING. Wait until it has aborted "
+            f"{task.get('type')} task {_jget(task, 'id', 'task_id')} is ABORTING. Wait until it has aborted "
             "before the upgrade (WEKAPP-686232)"
         )
 
