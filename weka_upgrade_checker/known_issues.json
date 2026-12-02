@@ -7,6 +7,7 @@
         "problematic_kernel_arguments": [ ],
         "internal_reference": "WEKAPP-682083",
         "recommendation": "Upgrade to 4.4.38 or later first",
+        "fixed_in": "4.4.38",
         "source_versions": [
             {
                 "min": "4.4.30",

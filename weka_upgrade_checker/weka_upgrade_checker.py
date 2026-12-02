@@ -136,7 +136,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.13.20"
+pg_version = "1.13.21"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -4011,6 +4011,10 @@ def check_known_issues(
                     # before the first hop, so an intermediate version has to be matched here too.
                     source_ranges = issue.get("source_versions")
                     if source_ranges and not _in_version_ranges(upgrade_hops[index - 1], source_ranges):
+                        continue
+                    # A hop that lands on fixed_in's release line at or past it is the recommended route itself.
+                    fixed_in = issue.get("fixed_in")
+                    if fixed_in and _in_version_ranges(version, [{"min": fixed_in, "max": ""}]):
                         continue
                     if "affected_versions" in issue:
                         if not _in_version_ranges(version, issue["affected_versions"]):
