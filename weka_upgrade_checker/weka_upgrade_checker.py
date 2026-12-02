@@ -136,7 +136,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.13.19"
+pg_version = "1.13.20"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -4511,13 +4511,17 @@ def main():
         dest="json_output",
         metavar="FILE",
         default=None,
-        help="Also write the result of every check to FILE as JSON.",
+        help="Write the result of every check to FILE as JSON.",
     )
     parser.add_argument("--dude", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.version:
         print("WEKA upgrade checker version: %s" % pg_version)
         sys.exit(0)
+
+    # A usage error leaves an existing --json file as it was, as --version does.
+    if not args.target_version:
+        parser.error("--target-version is required.")
 
     global json_output_path
     json_output_path = args.json_output
@@ -4528,9 +4532,6 @@ def main():
         write_json_results(json_output_path, args.target_version)
         atexit.register(write_json_results, json_output_path, args.target_version)
         exit_on_signal(json_output_path, args.target_version)
-
-    if not args.target_version:
-        parser.error("--target-version is required.")
 
     check_pg_version()
 
