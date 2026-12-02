@@ -134,7 +134,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.13.18"
+pg_version = "1.13.19"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -2159,8 +2159,8 @@ def free_space_check_data(results):
                 )
 
         if shortfalls:
-            # The NDU refuses to start on this host (verifyAvailableDiskSpace).
-            BAD(
+            # A heuristic: the NDU checks free space with the agent's own rule and can pass a host this flags.
+            WARN(
                 f"Host: {host_name} does not have enough free capacity for upgrade "
                 f"(needs 1.5x each container's data dir size free): {'; '.join(shortfalls)}"
             )
