@@ -136,7 +136,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.13.25"
+pg_version = "1.14.0"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -4459,7 +4459,7 @@ def target_version_check(
         Uses cost-based search:
           - Same-major hops cost 1, cross-major hops cost 2.
           - Within equal cost, more same-major hops are preferred.
-          - Within equal cost and same-major hops, higher same-major intermediates are preferred.
+          - Within equal cost and same-major hops, higher intermediates are preferred, hop by hop.
         Min/max rules are filtered to only compare versions matching the current version's major.
         """
         weka_version = weka_version.strip()
@@ -4490,7 +4490,7 @@ def target_version_check(
                 parts.append(0)
             return tuple(parts[:4])
 
-        heap = [(0, 0, (0, 0, 0, 0), [weka_version])]  # (cost, neg_same_major, neg_max_intermediate, path)
+        heap = [(0, 0, (), [weka_version])]  # (cost, neg_same_major, neg_intermediates, path)
         visited = set()
 
         while heap:
@@ -4532,15 +4532,12 @@ def target_version_check(
                 hop_cost = 1 if same_major(ver, current) else 2
                 new_cost = cost + hop_cost
                 new_neg_same = neg_same - (1 if same_major(ver, current) else 0)
-                # Only track same-major-as-source intermediates as tiebreaker, exclude destination
+                # Tiebreak on every intermediate (any major), hop by hop, preferring the highest;
+                # otherwise ties fall through to a string compare of the path and pick the lowest.
                 if ver == target_version:
                     new_neg_max = neg_max
-                elif same_major(ver, weka_version):
-                    vkey = version_sort_key(ver)
-                    cur_neg = tuple(-x for x in vkey)
-                    new_neg_max = min(neg_max, cur_neg)
                 else:
-                    new_neg_max = neg_max
+                    new_neg_max = neg_max + (tuple(-x for x in version_sort_key(ver)),)
                 heapq.heappush(heap, (new_cost, new_neg_same, new_neg_max, path + [ver]))
 
         WARN(f"Could not reach target version {target_version} from {weka_version}")
