@@ -136,7 +136,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.13.21"
+pg_version = "1.13.22"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -3955,10 +3955,11 @@ def _in_version_ranges(version, ranges):
             min_ok = (not vmin) or V(version) >= V(vmin)
             max_ok = V(version) < V(vmax)
         else:
-            # An open-ended range covers the rest of min's release line
-            # (e.g. 4.4.30+ means 4.4.x only), not every later major.
+            # An open-ended range covers the rest of the line min names, i.e.
+            # min minus its last component: 4.4.30+ means 4.4.x only, 4.0+ means 4.x.
             min_ok = V(version) >= V(vmin)
-            max_ok = V(version).release[:2] == V(vmin).release[:2]
+            line = V(vmin).release[:-1]
+            max_ok = V(version).release[:len(line)] == line
 
         if min_ok and max_ok:
             return True
