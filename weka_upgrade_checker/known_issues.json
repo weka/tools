@@ -155,14 +155,10 @@
         "problematic_kernel_arguments": [ ],
         "internal_reference": "WEKAPP-708215",
         "recommendation": "BEFORE UPGRADE: weka debug override add --key fs.tryDeleteDirectorySlices.tree_call --value false --force",
-        "affected_versions": [
+        "source_versions": [
             {
-                "min": "4.4",
-                "max": ""
-            },
-            {
-                "min": "5.0",
-                "max": ""
+                "min": "4",
+                "max": "5.1.20"
             }
         ],
         "multi_org": false,
