@@ -136,7 +136,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.13.24"
+pg_version = "1.13.25"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
