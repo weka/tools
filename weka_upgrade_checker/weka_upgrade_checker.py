@@ -4062,7 +4062,9 @@ def exit_on_signal(path, target_version):
         finally:
             os._exit(128 + signum)
     for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, handler)
+        # Keep an inherited SIG_IGN (nohup), or the run dies with its terminal.
+        if signal.getsignal(signum) is not signal.SIG_IGN:
+            signal.signal(signum, handler)
 
 
 def finish():
