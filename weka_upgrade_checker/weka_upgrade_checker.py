@@ -2796,9 +2796,11 @@ def available_memory_check(host_name, result, num_containers=None):
     # 4.74 GiB pass here and then be refused by the upgrade.
     try:
         lines = result.strip().splitlines()
-        if num_containers is None:
+        counted_locally = num_containers is None
+        if counted_locally:
             # Host named with -b and absent from the cluster container list; fall back
-            # to its own `weka local ps` count, which also counts protocol containers.
+            # to its own `weka local ps` count, which also counts protocol containers,
+            # so a shortfall on that count may not be one the upgrade sees.
             num_containers = int(lines[0].strip())
         available_bytes = parse_available_memory("\n".join(lines[1:]))
         available_gib = available_bytes >> 30
@@ -2806,6 +2808,12 @@ def available_memory_check(host_name, result, num_containers=None):
 
         if available_bytes == 0:
             WARN(f"Could not read MemAvailable from /proc/meminfo on {host_name}")
+        elif available_gib < min_required and counted_locally and available_gib >= 5:
+            WARN(
+                f"{host_name} has only {available_bytes / 2 ** 30:.2f}GiB available for {num_containers} containers "
+                f"(counted as {available_gib}GiB), below {min_required}GiB; the count includes protocol containers, "
+                f"which the upgrade does not count, so it may still start"
+            )
         elif available_gib < min_required:
             # The NDU refuses to start on this host (verifyAvailableMemory).
             BAD(
