@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import atexit
 import base64
 import concurrent.futures
 import datetime
@@ -11,6 +12,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import tarfile
@@ -134,7 +136,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.13.19"
+pg_version = "1.13.23"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -170,20 +172,51 @@ num_warn = 0
 num_bad = 0
 num_good = 0
 
+# One record per verdict, for --json. A check's id is its section heading, so it stays the same across runs.
+check_results = []
+current_section = None
+current_detail = None
+source_version = None
+json_output_path = None
+# The JSON is written on any exit, a crash included; only a run that reaches finish() is complete.
+run_completed = False
+
+
+def _record(verdict, text):
+    check_results.append({
+        "id": re.sub(r"[^a-z0-9]+", "-", (current_section or "general").lower()).strip("-"),
+        "section": current_section,
+        "detail": current_detail,
+        "verdict": verdict,
+        "message": text,
+    })
+
 
 def ECHO(text):
     wrapped_text = textwrap.fill(text, width=150, subsequent_indent="          ")
     print(f"{colors.OKPURPLE}{' ' * 9}ℹ️  {wrapped_text}{colors.ENDC}")
     logging.info(wrapped_text)
 
-def INFO(text):
+def INFO(text, section=True):
+    global current_section, current_detail
+    if section:
+        current_section, current_detail = text.strip(), None
     nl = "\n"
     wrapped_text = textwrap.fill(text, width=150, subsequent_indent="          ")
     print(f"{colors.OKPURPLE}{nl}{wrapped_text}{nl}{colors.ENDC}")
     logging.info(wrapped_text)
 
 
-def INFO2(text):
+def clear_detail():
+    """For a verdict on a host that got no sub-heading, so it doesn't inherit the previous host's."""
+    global current_detail
+    current_detail = None
+
+
+def INFO2(text, as_detail=True):
+    global current_detail
+    if as_detail:
+        current_detail = text.strip()
     nl = "\n"
     wrapped_text = textwrap.fill(text, width=150, subsequent_indent="          ")
     print(f"{colors.OKCYAN}{nl}{wrapped_text}{nl}{colors.ENDC}")
@@ -196,6 +229,7 @@ def GOOD(text):
     print(f"{colors.OKGREEN}{' ' * 5}✅  {wrapped_text}{colors.ENDC}")
     logging.info(wrapped_text)
     num_good += 1
+    _record("pass", text)
 
 
 def WARN(text):
@@ -204,6 +238,7 @@ def WARN(text):
     print(f"{colors.WARNING}{' ' * 5}⚠️  {wrapped_text}{colors.ENDC}")
     logging.warning(wrapped_text)
     num_warn += 1
+    _record("warn", text)
 
 
 def WARN2(text):
@@ -213,6 +248,7 @@ def WARN2(text):
     print(f"{colors.WARNING}{' ' * 5}{wrapped_text}{nl}{colors.ENDC}")
     logging.warning(wrapped_text)
     num_warn += 1
+    _record("warn", text)
 
 
 def BAD(text):
@@ -228,6 +264,7 @@ def BAD(text):
     print(f"{colors.FAIL}{' ' * 5}❌  {wrapped_text}{colors.ENDC}")
     logging.debug("\n".join(wrapped_lines))
     num_bad += 1
+    _record("fail", text)
 
 
 _GLYPHS = "=4yZulGa0BSe0lmdlJnYgUGbvh2dgUGa0Byb05WagQ3buBSZydSdvlHImlGIv5WayVGZ1REIsVEIy9GIsIXZkVHRgwCa1BicvBCLzNXZuVGZ1REIzlGSgwCa1BCLy9GI0FGa0BCL39mbrBSdvlFIuUWbgwGbhNGI19WegQXYodHIzdCdhhGdg82Ug4SZkVHRgUGa0BSbnkEIuk2azd3biVGTg4icNBSZydSdvlFIucSarN3dvJWZMBiLy10JgQ3buBSbhBSS"
@@ -516,6 +553,112 @@ def major_version_upgrade_check(weka_version, target_version):
         GOOD("Upgrade does not cross a major version")
 
 
+def check_open_upgrade_phase(weka_info):
+    INFO("CHECKING FOR AN UNFINISHED UPGRADE")
+    upgrade_info = weka_info.get("upgrade_info")
+    if not isinstance(upgrade_info, dict):
+        GOOD("This release does not report upgrade phases; skipped")
+        return
+    phase = upgrade_info.get("upgrade_phase")
+    if not phase:
+        GOOD("No upgrade phase is open")
+        return
+    BAD(
+        f"An earlier upgrade is still open in its {phase} phase "
+        f"({upgrade_info.get('upgraded_containers')}/{upgrade_info.get('total_containers')} containers upgraded). "
+        "Finish or abort it before starting a new upgrade."
+    )
+
+
+# Overrides that P1 upgrade incidents traced to being left set (WEKAPP-695636, WEKAPP-360074).
+HARMFUL_OVERRIDES = {
+    "dont_change_quorum": "stops the leader from changing quorum while containers restart",
+    "bucket_rebalancer_disabled": "disables the bucket rebalancer",
+    "bucket_rebalancer_disabled_single_bucket": "disables the bucket rebalancer for a bucket",
+    "config.service.dump_config_root.interval": "its units differ between releases; the value may mean something else on the target",
+}
+
+
+def _override_off(value):
+    return str(value).strip().lower() in ("false", "0", "no", "off")
+
+
+def harmful_overrides(overrides):
+    """(key, reason) for each enabled override that should not be left set during an upgrade."""
+    found = []
+    for override in overrides:
+        if override.get("enabled") is False:
+            continue
+        key = override.get("key")
+        if key in HARMFUL_OVERRIDES:
+            found.append((key, HARMFUL_OVERRIDES[key]))
+        elif key == "bucket_rebalancer_enabled" and _override_off(override.get("value")):
+            found.append((key, "disables the bucket rebalancer"))
+    return found
+
+
+def aborting_tasks(cluster_tasks):
+    # A DATA_REDUCTION task stuck in ABORTING blocked the dataserv prepare in WEKAPP-686232.
+    return [task for task in cluster_tasks if "ABORTING" in str(task.get("state", "")).upper()]
+
+
+# raid.d SSD_EXHAUSTION_THRESHOLD: a bucket at 98% stops taking writes.
+BUCKET_FILL_LIMIT_PERCENT = 98
+
+
+def _bucket_fill_percent(bucket):
+    fill = bucket.get("fill_level_percent")
+    if fill is not None:
+        return float(fill)
+    raid = (bucket.get("fields") or {}).get("raid") or {}
+    writable_chunks = raid.get("writableChunks")
+    used = raid.get("usedWritableBlocks")
+    if not writable_chunks or used is None:
+        return None
+    return 100.0 * used / (writable_chunks << 15)
+
+
+def full_buckets(buckets):
+    """(full, unmeasured): (bucket id, fill percent) at or above the fill limit, and the ids whose fill could not be read."""
+    rows = buckets.items() if isinstance(buckets, dict) else (
+        (_jget(b, "bucket_id", "id"), b) for b in buckets
+    )
+    found, unmeasured = [], []
+    for bucket_id, bucket in rows:
+        fill = _bucket_fill_percent(bucket)
+        if fill is None:
+            unmeasured.append(bucket_id)
+        elif fill >= BUCKET_FILL_LIMIT_PERCENT:
+            found.append((bucket_id, round(fill, 1)))
+    return found, unmeasured
+
+
+def check_bucket_fill():
+    INFO("CHECKING BUCKET FILL LEVEL")
+    try:
+        buckets = json.loads(
+            subprocess.check_output(["weka", "cluster", "bucket", "-J"], stderr=subprocess.STDOUT)
+        )
+    except (subprocess.CalledProcessError, ValueError) as e:
+        WARN(f"Unable to read bucket fill levels ({e}); check `weka cluster bucket` manually")
+        return
+    full, unmeasured = full_buckets(buckets)
+    if unmeasured:
+        WARN(
+            f"Could not read the fill level of {len(unmeasured)} bucket(s); check `weka cluster bucket` manually "
+            f"for any at or above {BUCKET_FILL_LIMIT_PERCENT}%"
+        )
+    if not full:
+        if not unmeasured:
+            GOOD(f"All buckets are below {BUCKET_FILL_LIMIT_PERCENT}% full")
+        return
+    BAD(
+        f"Buckets at or above {BUCKET_FILL_LIMIT_PERCENT}% full stop taking writes, and the upgrade "
+        "moves data between them. Free space or add capacity first (WEKAPP-693102)\n"
+    )
+    printlist([v for row in full for v in (row[0], f"{row[1]}%")], 2)
+
+
 def weka_cluster_checks(target_version):
     INFO("VERIFYING WEKA AGENT STATUS")
     weka_agent_service = subprocess.call(
@@ -602,7 +745,10 @@ def weka_cluster_checks(target_version):
         WARN(f"The cluster may be running a specialized hotfix version of WEKA {weka_versions}; confirm that required hotfixes are included in upgrade target version.")
 
     weka_version = clean_version_string(weka_versions)
+    global source_version
+    source_version = weka_version
 
+    INFO("VALIDATING SOURCE AND TARGET VERSIONS")
     if V(weka_version) < V("4.2.0"):
         BAD(f"This version of the WEKA upgrade checker will not work with clusters running releases older than 4.2.0.\n" \
              "Please contact the WEKA Customer Success Team for assistance.")
@@ -730,7 +876,8 @@ def weka_cluster_checks(target_version):
     if rebuild_pct == 0:
         GOOD("No rebuild in progress")
     else:
-        WARN(f'Rebuild in progress - {rebuild_pct} complete')
+        # The NDU refuses to start during a rebuild (verifyNoRebuild).
+        BAD(f'Rebuild in progress - {rebuild_pct} complete')
 
 
     INFO("VERIFYING WEKA BACKEND MACHINES")
@@ -809,6 +956,8 @@ def weka_cluster_checks(target_version):
         BAD(
             f"Multiple container versions detected: {', '.join(unique_versions)}. Upgrade is not possible until all container versions match."
         )
+
+    check_open_upgrade_phase(weka_info)
 
     INFO("Validating compute processes avg CPU utilization")
     spinner = Spinner("  Processing Data   ", color=colors.OKCYAN)
@@ -1084,8 +1233,11 @@ def weka_cluster_checks(target_version):
     if not active_unwritable_drives:
         GOOD(f"All drives are active and writable")
     else:
-        WARN(f"The following drives are active but not writable\n")
+        # The NDU refuses to start with an unwritable drive (verifyAllDisksWritable).
+        BAD(f"The following drives are active but not writable\n")
         printlist(active_unwritable_drives, 5)
+
+    check_bucket_fill()
 
     if V("4.0") <= V(weka_version) < V("4.2.1"):
         INFO("VERIFYING DRIVES CONFIGURATION")
@@ -1228,6 +1380,9 @@ def weka_cluster_checks(target_version):
     if override_list:
         printlist(override_list, 5)
 
+    for key, reason in harmful_overrides(manual_overrides):
+        WARN(f"Override {key} is set: it {reason}. Remove it before the upgrade unless WEKA Customer Success asked for it")
+
 
     # WEKAPP-578864
     try:
@@ -1264,6 +1419,12 @@ def weka_cluster_checks(target_version):
     else:
         WARN("There are active cluster tasks that should be considered before running the upgrade.")
         printlist(bg_task, 2)
+
+    for task in aborting_tasks(cluster_tasks):
+        BAD(
+            f"{task.get('type')} task {_jget(task, 'id', 'task_id')} is ABORTING. Wait until it has aborted "
+            "before the upgrade (WEKAPP-686232)"
+        )
 
     INFO("CHECKING FOR WEKA BLACKLISTED NODES")
     blacklist = []
@@ -1971,6 +2132,7 @@ def _check_os_distro(host_name, os_id, version_id, kernel, weka_version, backend
         print(f"{' ' * 5}⚠️  {colors.OKGREEN}{green_part}{colors.WARNING}{yellow_part}{colors.ENDC}")
         logging.warning(green_part + yellow_part)
         num_warn += 1
+        _record("warn", green_part + yellow_part)
     else:
         BAD(
             f"Host {host_name}: OS {os_id} {version_id}{kernel_str} "
@@ -2157,6 +2319,7 @@ def free_space_check_data(results):
                 )
 
         if shortfalls:
+            # A heuristic: the NDU checks free space with the agent's own rule and can pass a host this flags.
             WARN(
                 f"Host: {host_name} does not have enough free capacity for upgrade "
                 f"(needs 1.5x each container's data dir size free): {'; '.join(shortfalls)}"
@@ -2644,7 +2807,8 @@ def available_memory_check(host_name, result, num_containers=None):
         if available_bytes == 0:
             WARN(f"Could not read MemAvailable from /proc/meminfo on {host_name}")
         elif available_gib < min_required:
-            WARN(
+            # The NDU refuses to start on this host (verifyAvailableMemory).
+            BAD(
                 f"{host_name} has only {available_bytes / 2 ** 30:.2f}GiB available for {num_containers} containers "
                 f"(counted as {available_gib}GiB); the upgrade requires {min_required}GiB and will refuse to start"
             )
@@ -3012,7 +3176,7 @@ def backend_host_checks(
     multi_org
 ):
     INFO("CHECKING PASSWORDLESS SSH CONNECTIVITY")
-    INFO("Testing passwordless SSH using backend IP addresses, then hostnames")
+    INFO("Testing passwordless SSH using backend IP addresses, then hostnames", section=False)
     results = parallel_execution(
         ssh_bk_hosts,
         ["/bin/true"],
@@ -3298,6 +3462,7 @@ def backend_host_checks(
     )
     for host_name, result in results:
         if result is None:
+            clear_detail()
             WARN(f"Unable to check for invalid endpoint IPs on Host: {host_name}")
         else:
             invalid_endpoints(host_name, result, backend_ips_set)
@@ -3343,7 +3508,8 @@ def backend_host_checks(
     if not key_secret:
         GOOD(f"No secret found across all hosts")
     else:
-        INFO2(f"Global key secret: {key_secret}")
+        # The secret is shown on screen only; --json output is meant to be kept and passed around.
+        INFO2(f"Global key secret: {key_secret}", as_detail=False)
 
         missing_secrets = compare_global_secrets(container_data, key_secret)
 
@@ -3363,6 +3529,7 @@ def backend_host_checks(
     )
     for host_name, result in results:
         if result is None:
+            clear_detail()
             WARN(f"Unable to determine Host: {host_name} available trace space")
         else:
             weka_traces_size(host_name, result)
@@ -3376,6 +3543,7 @@ def backend_host_checks(
     )
     for host_name, result in results:
         if result is None:
+            clear_detail()
             WARN(f"Unable to determine Host: {host_name} CPU instruction set")
         else:
             cpu_instruction_set(host_name, result)
@@ -3851,10 +4019,71 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
 
 
 def cluster_summary():
+    global num_good, num_warn, num_bad
+    counts = (num_good, num_warn, num_bad)
+    recorded = len(check_results)
     INFO("CLUSTER SUMMARY:")
     GOOD(f"Total Checks Passed: {num_good}")
     WARN(f"Total Warnings: {num_warn}")
     BAD(f"Total Checks Failed: {num_bad}")
+    # The summary lines are not checks; keep them out of the counts the exit code reads.
+    num_good, num_warn, num_bad = counts
+    del check_results[recorded:]
+
+
+def write_json_results(path, target_version):
+    # Written to a temporary file and renamed, so a run killed mid-write leaves the previous document, not half of one.
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w") as f:
+        json.dump({
+            "checker_version": pg_version,
+            "completed": run_completed,
+            "source_version": source_version,
+            "target_version": target_version,
+            "summary": {"pass": num_good, "warn": num_warn, "fail": num_bad},
+            "checks": check_results,
+        }, f, indent=2)
+    os.replace(tmp_path, path)
+
+
+def exit_on_signal(path, target_version):
+    """atexit does not run on a signal, so write the results here, then exit as the signal would have."""
+    def handler(signum, frame):
+        try:
+            write_json_results(path, target_version)
+        finally:
+            os._exit(128 + signum)
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, handler)
+
+
+def finish():
+    global run_completed
+    run_completed = True
+    create_tar_file(log_file_path, "./weka_upgrade_checker.tar.gz")
+    # Warnings alone still exit 0, so a run can gate on the failures.
+    sys.exit(1 if num_bad else 0)
+
+def _in_version_ranges(version, ranges):
+    """True if version falls in any {min, max} range: [min, max), or min's release line when max is empty."""
+    for vrange in ranges:
+        vmin = vrange.get("min")
+        vmax = vrange.get("max")
+
+        if vmax:
+            min_ok = (not vmin) or V(version) >= V(vmin)
+            max_ok = V(version) < V(vmax)
+        else:
+            # An open-ended range covers the rest of the line min names, i.e.
+            # min minus its last component: 4.4.30+ means 4.4.x only, 4.0+ means 4.x.
+            min_ok = V(version) >= V(vmin)
+            line = V(vmin).release[:-1]
+            max_ok = V(version).release[:len(line)] == line
+
+        if min_ok and max_ok:
+            return True
+    return False
+
 
 def check_known_issues(
     upgrade_hops,
@@ -3896,47 +4125,36 @@ def check_known_issues(
                     if issue.get("version_from"):
                         if V(version) <= V(issue['version_from']) and V(upgrade_hops[-1]) > V(issue['version_from']):
                             found_issues.append((key, description, issue.get("recommendation")))
-                    else:
-                         for vrange in issue.get("affected_versions", []):
-                             vmin = vrange.get("min")
-                             vmax = vrange.get("max")
+                        continue
 
-                             if vmax:
-                                 min_ok = (not vmin) or V(version) >= V(vmin)
-                                 max_ok = V(version) < V(vmax)
-                             else:
-                                 # An open-ended range covers the rest of the line min names, i.e.
-                                 # min minus its last component: 4.4.30+ means 4.4.x only, 4.0+ means 4.x.
-                                 min_ok = V(version) >= V(vmin)
-                                 line = V(vmin).release[:-1]
-                                 max_ok = V(version).release[:len(line)] == line
+                    # source_versions ties an issue to the version a hop starts from. The checker runs once,
+                    # before the first hop, so an intermediate version has to be matched here too.
+                    source_ranges = issue.get("source_versions")
+                    if source_ranges and not _in_version_ranges(upgrade_hops[index - 1], source_ranges):
+                        continue
+                    # A hop that lands on fixed_in's release line at or past it is the recommended route itself.
+                    fixed_in = issue.get("fixed_in")
+                    if fixed_in and _in_version_ranges(version, [{"min": fixed_in, "max": ""}]):
+                        continue
+                    if "affected_versions" in issue:
+                        if not _in_version_ranges(version, issue["affected_versions"]):
+                            continue
+                    elif not source_ranges:
+                        continue
 
-                             if min_ok and max_ok:
-                                related_protocols = set(issue.get("related_protocols", []))
-                                related_link_types = set(issue.get("link_types", []))
-                                requires_obj_store = issue.get("obj_store", False)
-                                requires_multi_org = issue.get("multi_org", False)
+                    related_protocols = set(issue.get("related_protocols", []))
+                    related_link_types = set(issue.get("link_types", []))
 
-                                # Check protocols
-                                if related_protocols and not (related_protocols & enabled_protocols):
-                                    continue
+                    if related_protocols and not (related_protocols & enabled_protocols):
+                        continue
+                    if related_link_types and link_type not in related_link_types:
+                        continue
+                    if issue.get("obj_store", False) and not obj_store_enabled:
+                        continue
+                    if issue.get("multi_org", False) and not multi_org:
+                        continue
 
-                                # Check link type
-                                if related_link_types and link_type not in related_link_types:
-                                    continue
-
-                                # Check object store
-                                if requires_obj_store and not obj_store_enabled:
-                                    continue
-
-                                # Check if multiple organizations
-                                if requires_multi_org and not multi_org:
-                                    continue
-
-                                found_issues.append((key, description, issue.get("recommendation")))
-                                # Stop at the first matching range so an issue with
-                                # multiple affected_versions entries isn't reported twice.
-                                break
+                    found_issues.append((key, description, issue.get("recommendation")))
 
                 hop_kind = "target" if index == len(upgrade_hops) - 1 else "intermediate"
                 if found_issues:
@@ -4368,8 +4586,6 @@ def main():
         print(_paint(_seq(_GLYPHS)))
         sys.exit(0)
 
-    check_pg_version()
-
     parser = argparse.ArgumentParser(
         description="WEKA Upgrade Checker",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -4420,17 +4636,38 @@ def main():
         type=str,
         help="Specify the target version for upgrade path calculation.",
     )
+    parser.add_argument(
+        "--json",
+        dest="json_output",
+        metavar="FILE",
+        default=None,
+        help="Write the result of every check to FILE as JSON.",
+    )
     parser.add_argument("--dude", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.version:
         print("WEKA upgrade checker version: %s" % pg_version)
         sys.exit(0)
 
+    # A usage error leaves an existing --json file as it was, as --version does.
     if not args.target_version:
         parser.error("--target-version is required.")
 
+    global json_output_path
+    json_output_path = args.json_output
+    if json_output_path:
+        # Early failures exit from inside the checks, so the file is written on every exit, not from finish().
+        # An incomplete document replaces an old one first, before anything can exit: an earlier run's pass is
+        # never read as this one's, and a run killed with SIGKILL still leaves a file that says it did not finish.
+        write_json_results(json_output_path, args.target_version)
+        atexit.register(write_json_results, json_output_path, args.target_version)
+        exit_on_signal(json_output_path, args.target_version)
+
+    check_pg_version()
+
     ssh_identity = args.ssh_identity or None
 
+    INFO("VALIDATING TARGET VERSION")
     try:
         with open(_UPGRADE_PATH_FILE, "r") as f:
             upgrade_map = json.load(f)
@@ -4456,8 +4693,6 @@ def main():
             r.multi_org,
         )
         client_hosts_checks(r.weka_version, r.ssh_cl_hosts, ssh_identity, target_version=args.target_version)
-        cluster_summary()
-        INFO(f"Cluster upgrade checks complete!")
         if args.target_version:
             target_version_check(
                 r.weka_version,
@@ -4470,8 +4705,9 @@ def main():
                 r.obj_store_enabled,
                 r.multi_org
             )
-        create_tar_file(log_file_path, "./weka_upgrade_checker.tar.gz")
-        sys.exit(0)
+        cluster_summary()
+        INFO(f"Cluster upgrade checks complete!")
+        finish()
 
     elif args.cluster_checks_only:
         weka_cluster_checks(
@@ -4479,8 +4715,7 @@ def main():
         )
         cluster_summary()
         INFO(f"Cluster upgrade checks complete!")
-        create_tar_file(log_file_path, "./weka_upgrade_checker.tar.gz")
-        sys.exit(0)
+        finish()
 
     elif args.check_specific_backend_hosts:
         r = weka_cluster_checks(target_version=args.target_version)
@@ -4497,8 +4732,7 @@ def main():
         )
         cluster_summary()
         INFO(f"Cluster upgrade checks complete!")
-        create_tar_file(log_file_path, "./weka_upgrade_checker.tar.gz")
-        sys.exit(0)
+        finish()
 
     elif args.skip_client_checks:
         r = weka_cluster_checks(target_version=args.target_version)
@@ -4513,8 +4747,6 @@ def main():
             r.good_nfs_hosts,
             r.multi_org,
         )
-        cluster_summary()
-        INFO(f"Cluster upgrade checks complete!")
         if args.target_version:
             target_version_check(
                 r.weka_version,
@@ -4527,8 +4759,9 @@ def main():
                 r.obj_store_enabled,
                 r.multi_org
             )
-        create_tar_file(log_file_path, "./weka_upgrade_checker.tar.gz")
-        sys.exit(0)
+        cluster_summary()
+        INFO(f"Cluster upgrade checks complete!")
+        finish()
 
 
 if __name__ == "__main__":
