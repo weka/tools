@@ -1,4 +1,24 @@
 {
+    "WEKAPP-711813":
+    {
+          "description": "Subdirectory mounts (fs/subdir) fail with EPERM on containers created before 5.1.30: missing devContainsHostNames defaults to a host-prefix strip",
+          "related_protocols": [],
+          "link_types": [],
+          "problematic_kernel_arguments": [ ],
+          "link_types": [],
+          "problematic_kernel_arguments": [ ],
+          "internal_reference": "WEKAPP-711813",
+          "recommendation": "Mount the filesystem root and bind-mount the subdirectory; check: grep -c devContainsHostNames /opt/weka/data/*/container/resources.json (0 = affected)",
+          "source_versions": [
+              { "min": "", "max": "5.1.30" }
+          ],
+          "affected_versions": [
+              { "min": "5.1.30", "max": "" },
+              { "min": "6.0", "max": "" }
+          ],
+          "multi_org": false,
+          "obj_store": false
+    },
     "WEKAPP-682083":
     {
         "description": "Every node asserts on Cannot CREATE an existing key when a container restarts mid-upgrade with a stale config",
