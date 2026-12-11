@@ -136,7 +136,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.14.3"
+pg_version = "1.14.4"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -2231,46 +2231,288 @@ def time_check(host_name, result):
         GOOD(f"Time check passed on host: {host_name}")
 
 
-def mtu_mismatch_check(results):
-    # All backend dataplane NICs should share one MTU; a mismatch can cause
-    # cluster communication problems. Each host's `result` holds one
-    # "<container>:<nic>:<mtu>" line per dataplane NIC read from sysfs. Only the
-    # SET of distinct MTU values matters for the verdict.
-    nics_by_mtu = {}
+# IP MTU needed to carry WEKA's 4056-byte UDP payload (WEKAPP-640076); required
+# on every dataplane NIC of a mixed IB+ETH network.
+LARGE_FRAME_MTU = 4076
+# Protocol containers are not compared (same exclusions as before).
+_MTU_SKIP_CONTAINERS = {"envoy", "ganesha", "samba", "smbw", "s3", "dataserv"}
+_LINK_LAYERS = ("ETH", "IB")
 
-    for host_name, result in results:
-        if result is None:
-            WARN(f"Unable to determine dataplane NIC MTUs on Host: {host_name}")
+
+def _short_host(name):
+    """Hostname without domain, for matching CLI hostnames to SSH targets."""
+    name = str(name).lower()
+    return name if _addr_kind(name) == "IP" else name.split(".")[0]
+
+
+def _nic_label(nic):
+    return f"{nic['host']} {nic['container']} {nic['iface'] or nic['pci']}"
+
+
+def _norm_pci(value):
+    """PCI address in one form (lowercase, with domain) so CLI sources match."""
+    v = str(value or "").strip().lower()
+    return "0000:" + v if re.fullmatch(r"[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]", v) else v
+
+
+_LINK_ALIASES = {"ETHERNET": "ETH", "INFINIBAND": "IB"}
+
+
+def _norm_link(value):
+    if not value:
+        return None
+    v = str(value).strip().upper()
+    return _LINK_ALIASES.get(v, v)
+
+
+def _resolve_nic_link_layers(nics):
+    """Set each NIC's link layer from `weka cluster servers show` (4.1+), matched
+    on container id and PCI address. Unmatched NICs keep link None."""
+    link_by_nic = {}
+    try:
+        servers = json.loads(
+            subprocess.check_output(["weka", "cluster", "servers", "list", "--role", "backend", "-J"])
+        )
+    except Exception as e:
+        logger.debug(f"servers list failed: {e}")
+        return
+    for server in servers:
+        try:
+            info = json.loads(
+                subprocess.check_output(["weka", "cluster", "servers", "show", str(server["uid"]), "-J"])
+            )
+            if isinstance(info, list):
+                info = info[0] if info else {}
+            ids = [
+                _typed_id(c.get("id"), "Host")
+                for c in info.get("containers") or []
+                if c.get("id") is not None
+            ]
+            for nd in info.get("network_devices") or []:
+                for hid in ids:
+                    link_by_nic[(hid, _norm_pci(nd.get("pci_address")))] = _norm_link(nd.get("link_layer_type"))
+        except Exception as e:
+            logger.debug(f"servers show {server}: {e}")
             continue
-        for line in str(result).splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                # A NIC's PCI address contains colons
-                container, rest = line.split(":", 1)
-                nic, mtu = rest.rsplit(":", 1)
-                mtu = int(mtu)
-            except ValueError:
-                WARN(f"Could not parse MTU data for host: {host_name}")
-                continue
-            nics_by_mtu.setdefault(mtu, []).append(f"{host_name} {container} {nic}")
+    for nic in nics:
+        nic["link"] = link_by_nic.get((nic["host_id"], nic["pci"]))
 
-    if not nics_by_mtu:
+
+def resolve_mtu_scope(values, backend_hosts):
+    """Map -b values (IPs or FQDNs) to backend container ids.
+
+    Returns (set of typed ids, values that match no backend)."""
+    scope, unmatched = set(), []
+    for value in values:
+        ids = {
+            bk.typed_id
+            for bk in backend_hosts
+            if str(value) == bk.ip or _short_host(value) == _short_host(bk.hostname)
+        }
+        if ids:
+            scope |= ids
+        else:
+            unmatched.append(str(value))
+    return scope, unmatched
+
+
+def collect_backend_nics(backend_hosts, link_type):
+    """Backend dataplane NICs from `weka cluster container net -J` (4.2+ and 6.x keys).
+
+    link_type is the cluster's `weka status` link layer (ETH, IB or IB+ETH). On a
+    single-link-layer cluster every NIC gets it; otherwise it is looked up per NIC.
+    mtu is 0 for a NIC with no kernel netdev (e.g. DPDK-bound). DOWN containers
+    are left out (their MTU is the last one reported); hosts with no UP container
+    are returned by hostname. A NIC shared by several containers of one host is
+    listed once.
+    """
+    containers, down_hosts = {}, set()
+    for bk in backend_hosts:
+        if str(bk.container).lower() in _MTU_SKIP_CONTAINERS:
+            continue
+        if str(bk.is_up).upper() == "DOWN":
+            down_hosts.add(bk.hostname)
+        else:
+            containers[bk.typed_id] = bk
+    down_hosts -= {bk.hostname for bk in containers.values()}
+    entries = json.loads(subprocess.check_output(["weka", "cluster", "container", "net", "-J"]))
+    nics, seen = [], set()
+    for entry in entries:
+        bk = containers.get(_typed_id(_jget(entry, "host_id", "container"), "Host"))
+        if bk is None:
+            continue
+        host = str(entry.get("hostname") or bk.hostname)
+        for dev in _jget(entry, "net_devices", "nics") or []:
+            iface = dev.get("interface_name") or ""
+            pci = _norm_pci(_jget(dev, "pci_slot", "pci_address", default=""))
+            key = (_short_host(host), pci or iface)
+            if key in seen:
+                continue
+            seen.add(key)
+            nics.append({
+                "host": host,
+                "host_id": bk.typed_id,
+                "container": bk.container,
+                "iface": iface,
+                "pci": pci,
+                "mtu": int(dev.get("mtu") or 0),
+                "slaves": [str(s) for s in dev.get("slave_devices") or []],
+                "link": link_type if link_type in _LINK_LAYERS else None,
+            })
+    if link_type not in _LINK_LAYERS:
+        _resolve_nic_link_layers(nics)
+    return nics, sorted(down_hosts)
+
+
+def _ssh_short_names(ssh_hosts, backend_hosts):
+    """{_host_id(h): short hostname} for SSH targets. -b hosts given as IPs are
+    mapped to their hostname through the backend IPs."""
+    by_ip = {bk.ip: _short_host(bk.hostname) for bk in backend_hosts}
+    names = {}
+    for h in ssh_hosts:
+        hid = str(_host_id(h))
+        names[hid] = by_ip.get(hid, _short_host(hid)) if _addr_kind(hid) == "IP" else _short_host(hid)
+    return names
+
+
+def apply_live_mtus(nics, links_by_host):
+    """Use the host's live kernel MTU (`ip -o link show`) where it can be read:
+    the CLI value can predate a later MTU change on the host."""
+    for n in nics:
+        live = (links_by_host.get(_short_host(n["host"])) or {}).get(n["iface"]) if n["iface"] else None
+        if live is None:
+            continue
+        if n["mtu"] > 0 and live[0] != n["mtu"]:
+            WARN(f"{_nic_label(n)}: WEKA reports MTU {n['mtu']}, kernel reports {live[0]}; using the kernel MTU")
+        n["mtu"] = live[0]
+
+
+def mtu_mismatch_check(nics, scope=None):
+    # MTUs must match within a link layer. Across link layers (IB+ETH) raw values
+    # differ by design (e.g. ETH 9000 + IB 4092 is supported), so a mixed network
+    # instead requires every NIC to carry 4 KB frames.
+    # scope (-b): set of container ids. All backends are still compared, but only
+    # a violation by a NIC in scope is BAD; others are WARN.
+    readable = [n for n in nics if n["mtu"] > 0]
+    if not readable:
         WARN(
             "Unable to determine dataplane NIC MTUs on any backend. The dataplane NICs "
             "may be bound to a userspace driver (e.g. DPDK igb_uio/vfio) that exposes no "
             "kernel MTU; MTU uniformity could not be verified."
         )
-    elif len(nics_by_mtu) == 1:
-        GOOD(f"All backend dataplane NICs use MTU {next(iter(nics_by_mtu))}")
-    else:
-        BAD(
-            "Mismatched MTUs found on backend dataplane NICs. This can lead to cluster "
-            "communication problems; set all dataplane NICs to the same MTU:"
-        )
-        for mtu, nics in sorted(nics_by_mtu.items()):
-            WARN(f"MTU {mtu}: {', '.join(nics)}")
+        return
+
+    def in_scope(group):
+        return scope is None or any(n["host_id"] in scope for n in group)
+
+    def report(group, text):
+        if in_scope(group):
+            BAD(text)
+            return False
+        WARN(text + " (outside -b scope)")
+        return True
+
+    by_link = {}
+    for n in readable:
+        by_link.setdefault(n["link"] or "UNKNOWN", {}).setdefault(n["mtu"], []).append(n)
+    unknown = by_link.pop("UNKNOWN", None)
+
+    ok = True
+    for link, by_mtu in sorted(by_link.items()):
+        if len(by_mtu) > 1:
+            group = [n for ns in by_mtu.values() for n in ns]
+            if scope is not None:
+                # -b: the MTU on the most hosts is the baseline; only named NICs off
+                # it are at fault. On a tie there is no baseline, so named NICs fail.
+                hosts = {mtu: len({n["host"] for n in ns}) for mtu, ns in by_mtu.items()}
+                top = [mtu for mtu, c in hosts.items() if c == max(hosts.values())]
+                baseline = top[0] if len(top) == 1 else None
+                group = [n for n in group if n["mtu"] != baseline]
+            ok = report(group, f"Mismatched MTUs on {link} backend dataplane NICs; set all {link} dataplane NICs to the same MTU:") and ok
+            for mtu, ns in sorted(by_mtu.items()):
+                WARN(f"{link} MTU {mtu}: {', '.join(_nic_label(n) for n in ns)}")
+
+    # Mixed network only; within one link layer, equality already applies. The
+    # only supported mixed MTU setting is ETH 9000 + IB 4K (docs.weka.io
+    # prerequisites), and IB 2K under DPDK is unreliable (WEKAPP-491110).
+    small = [n for n in readable if n["link"] and n["mtu"] < LARGE_FRAME_MTU]
+    if len(by_link) > 1 and small:
+        ok = report(
+            small,
+            f"Mixed IB+ETH network: every backend dataplane NIC must have MTU >= {LARGE_FRAME_MTU} to carry "
+            "4 KB WEKA frames (supported: ETH 9000 + IB 4K; WEKAPP-640076):",
+        ) and ok
+        for n in small:
+            WARN(f"MTU {n['mtu']}: {_nic_label(n)}")
+
+    if unknown:
+        names = ", ".join(_nic_label(n) for ns in unknown.values() for n in ns)
+        if by_link:
+            WARN("Could not determine the link layer of: " + names)
+        else:
+            WARN(
+                "Could not determine the link layer of any backend dataplane NIC, so MTUs were not "
+                "compared (per-link-layer and mixed-network 4 KB frame checks skipped): " + names
+            )
+
+    if ok and by_link:
+        if scope is None:
+            summary = ", ".join(f"{link} {next(iter(by_mtu))}" for link, by_mtu in sorted(by_link.items()))
+            GOOD(f"Backend dataplane NIC MTUs are consistent: {summary}" + (" (mixed network)" if len(by_link) > 1 else ""))
+        elif any(n["link"] and n["host_id"] in scope for n in readable):
+            GOOD("Dataplane NIC MTUs on the named hosts are consistent with all backends")
+        else:
+            WARN("No dataplane NIC MTU on the named hosts could be compared; MTU not verified for them")
+
+
+_IP_LINK_RE = re.compile(r"^\d+:\s+([^:@\s]+)(?:@([^:\s]*))?:\s+<[^>]*>\s+mtu\s+(\d+)(.*)$")
+
+
+def parse_ip_link(output):
+    """{ifname: (mtu, master, parent)} from `ip -o link show`. master is None if
+    not enslaved; parent is the lower device of a VLAN (bond0.100@bond0)."""
+    links = {}
+    for line in str(output).splitlines():
+        m = _IP_LINK_RE.match(line.strip())
+        if m:
+            master = re.search(r"\bmaster\s+(\S+)", m.group(4))
+            links[m.group(1)] = (int(m.group(3)), master.group(1) if master else None, m.group(2) or None)
+    return links
+
+
+def bond_slave_mtu_check(bonds, links_by_host):
+    # Bond members are listed by the CLI by PCI only, without MTU, so their MTU
+    # comes from `ip -o link show` on the host. A member below the bond MTU drops
+    # large frames that the bond accepts (WEKAPP-640076, WEKAPP-599659).
+    mismatched = []
+    all_inspected = True
+    for bond in bonds:
+        links = links_by_host.get(_short_host(bond["host"]))
+        if links is None:
+            all_inspected = False
+            WARN(f"Unable to inspect bond members of {_nic_label(bond)}")
+            continue
+        dev = bond["iface"]
+        if not any(master == dev for _, master, _ in links.values()):
+            # VLAN on a bond (bond0.100@bond0): members are enslaved to the parent.
+            parent = (links.get(dev) or (None, None, None))[2]
+            if parent:
+                dev = parent
+        bond_mtu = links[dev][0] if dev in links else bond["mtu"]
+        via = f" (on {dev})" if dev != bond["iface"] else ""
+        members = [(name, mtu) for name, (mtu, master, _) in sorted(links.items()) if master == dev]
+        if not members:
+            all_inspected = False
+            WARN(f"No bond members found for {_nic_label(bond)}{via}")
+        for name, mtu in members:
+            if mtu != bond_mtu:
+                mismatched.append(f"{_nic_label(bond)}{via} MTU {bond_mtu}: member {name} MTU {mtu}")
+    if mismatched:
+        WARN("Bond member MTU differs from its bond's MTU; set members to the bond MTU:")
+        for line in mismatched:
+            WARN(line)
+    elif bonds and all_inspected:
+        GOOD("Bond member MTUs match their bonds")
 
 
 def client_mount_check(host_name, result):
@@ -3181,7 +3423,9 @@ def backend_host_checks(
     s3_enabled,
     target_version,
     good_nfs_hosts,
-    multi_org
+    multi_org,
+    link_type=None,
+    mtu_scope=None,
 ):
     INFO("CHECKING PASSWORDLESS SSH CONNECTIVITY")
     INFO("Testing passwordless SSH using backend IP addresses, then hostnames", section=False)
@@ -3293,46 +3537,58 @@ def backend_host_checks(
         else:
             WARN(f"Unable to determine time on Host: {host_name}")
 
-    # Added 2026-10-22
-    #  Compare dataplane NIC MTUs across all backends. NICs
-    #  come from each non-protocol container's `weka local resources net`; the
-    #  Identifier column (col 2) is either a PCI address or an interface name.
-    #  The header row is skipped with `tail -n +2` rather than by matching its
-    #  text, since 6.x renames it from "NET DEVICE" to "Net Device". A NIC whose
-    #  MTU is not kernel-readable (e.g. a DPDK-bound device with no netdev)
-    #  reports 0 and is skipped; only NICs with a real MTU are compared.
+    # Added 2026-10-22, reworked 2026-12-11
+    #  Compare backend dataplane NIC MTUs per link layer: ETH 9000 + IB 4092 is a
+    #  supported mixed network and was flagged by the old cluster-wide compare.
+    #  NICs come from the WEKA CLI (backend containers only, protocol containers
+    #  excluded); the MTU of each NIC with a kernel netdev is then taken live from
+    #  `ip -o link show` on reachable backends, since the CLI value can be stale.
+    #  NICs with mtu 0 (no kernel netdev, e.g. DPDK-bound) are skipped.
     INFO("CHECKING FOR MISMATCHED DATAPLANE NIC MTUS ON BACKENDS")
-    # The MTU is read only from each backend's sysfs: the check SSHes to
-    # ssh_bk_hosts (backends only) and excludes protocol containers below, so
-    # the compared set is strictly backend dataplane NICs. `weka cluster
-    # container net -J` was deliberately NOT used as a second source: it is
-    # cluster-wide and carries no backend/client/protocol marker, so client or
-    # protocol NIC MTUs would merge in and could raise a spurious backend
-    # mismatch. (It also reports mtu 0 for DPDK-bound NICs, so it added nothing.)
-    mtu_cmd = (
-        "weka local ps --no-header 2>/dev/null | awk '{print $1}' "
-        "| grep -vw -e envoy -e ganesha -e samba -e smbw -e s3 -e dataserv | while read -r c; do "
-        '[ -n "$c" ] || continue; '
-        # `weka local resources net` requires root; other backend checks here
-        # ssh as a non-root sudo user, so this must be sudo or it prints nothing.
-        "sudo weka local resources net --container \"$c\" --stable 2>/dev/null | tail -n +2 | awk '{print $2}' "
-        "| while read -r nic; do "
-        '[ -n "$nic" ] || continue; mtu=""; '
-        'if [ -r "/sys/class/net/$nic/mtu" ]; then mtu=$(cat "/sys/class/net/$nic/mtu"); '
-        'else mtu=$(cat /sys/bus/pci/devices/"$nic"/net/*/mtu 2>/dev/null | head -1); fi; '
-        # An `if` (false -> exit 0) keeps the loop's exit status zero; an `&&`
-        # chain would make the whole pipeline exit non-zero whenever the last
-        # NIC has no readable MTU, which check_output treats as host failure.
-        'if [ -n "$mtu" ] && [ "$mtu" -gt 0 ] 2>/dev/null; then echo "$c:$nic:$mtu"; fi; '
-        "done; done"
-    )
-    results = parallel_execution(
-        ssh_bk_hosts,
-        [mtu_cmd],
-        use_check_output=True,
-        ssh_identity=ssh_identity,
-    )
-    mtu_mismatch_check(results)
+    #  With -b, all backends remain the baseline; only violations that include a
+    #  named host are BAD (see mtu_mismatch_check).
+    try:
+        nics, down_hosts = collect_backend_nics(backend_hosts, link_type)
+    except Exception as e:
+        nics = None
+        WARN(f"Unable to list backend dataplane NICs with the WEKA CLI: {e}")
+    if nics is not None:
+        for host in down_hosts:
+            WARN(f"MTU not verified on DOWN backend {host}")
+        scope = None
+        if mtu_scope:
+            scope, unmatched = resolve_mtu_scope(mtu_scope, backend_hosts)
+            for value in unmatched:
+                WARN(f"{value} is not a backend in this cluster; its MTU was not checked")
+
+        # -b hosts may be IPs, so SSH targets are mapped to CLI hostnames.
+        short_names = _ssh_short_names(ssh_bk_hosts, backend_hosts)
+        nic_hosts = {_short_host(n["host"]) for n in nics if n["iface"]}
+        links_by_host = {}
+        targets = [h for h in ssh_bk_hosts if short_names[str(_host_id(h))] in nic_hosts]
+        if targets:
+            # Non-root SSH may not have /sbin in PATH.
+            results = parallel_execution(
+                targets,
+                ["PATH=$PATH:/usr/sbin:/sbin ip -o link show"],
+                use_check_output=True,
+                ssh_identity=ssh_identity,
+            )
+            links_by_host = {
+                short_names.get(str(host_name), _short_host(host_name)): parse_ip_link(result)
+                for host_name, result in results
+                if result is not None
+            }
+        apply_live_mtus(nics, links_by_host)
+        mtu_mismatch_check(nics, scope)
+
+        bonds = [
+            n for n in nics
+            if n["slaves"] and n["iface"] and n["mtu"] > 0 and (scope is None or n["host_id"] in scope)
+        ]
+        if bonds:
+            INFO("CHECKING BOND MEMBER MTUS ON BACKENDS")
+            bond_slave_mtu_check(bonds, links_by_host)
 
     INFO("CHECKING WEKA DATA DIRECTORY SPACE USAGE ON BACKENDS")
     # Match the product's upgrade preflight (agent ensure_available_space, in
@@ -4698,6 +4954,7 @@ def main():
             args.target_version,
             r.good_nfs_hosts,
             r.multi_org,
+            link_type=r.link_type,
         )
         client_hosts_checks(r.weka_version, r.ssh_cl_hosts, ssh_identity, target_version=args.target_version)
         if args.target_version:
@@ -4736,6 +4993,8 @@ def main():
             args.target_version,
             r.good_nfs_hosts,
             r.multi_org,
+            link_type=r.link_type,
+            mtu_scope=args.check_specific_backend_hosts,
         )
         cluster_summary()
         INFO(f"Cluster upgrade checks complete!")
@@ -4753,6 +5012,7 @@ def main():
             args.target_version,
             r.good_nfs_hosts,
             r.multi_org,
+            link_type=r.link_type,
         )
         if args.target_version:
             target_version_check(
