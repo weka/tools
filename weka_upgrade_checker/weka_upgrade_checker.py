@@ -2693,19 +2693,46 @@ for d in /sys/class/infiniband/*; do
     [ "$(cat "$d/ports/1/link_layer" 2>/dev/null)" = "Ethernet" ] && ETH="$ETH $(basename "$d")";
 done;
 echo "MLX5_ETH=${ETH# }";
+MOD="";
+for mi in modinfo /sbin/modinfo /usr/sbin/modinfo; do
+    MOD=$($mi -F filename mlx5_core 2>/dev/null) && [ -n "$MOD" ] && break;
+done;
+case "$MOD" in
+    */kernel/drivers/*) SRC=inbox ;;
+    */extra/*|*/updates/*) SRC=ofed ;;
+    *) SRC=unknown ;;
+esac;
+echo "MLX_SRC=$SRC";
 V=$(cat /sys/module/mlx5_core/version 2>/dev/null);
-[ -z "$V" ] && V=$(ofed_info -s 2>/dev/null | sed -n 's/^[A-Za-z_-]*-\([0-9][0-9.-]*\).*/\1/p');
+[ -z "$V" ] && [ "$SRC" != inbox ] && V=$(ofed_info -s 2>/dev/null | sed -n 's/^[A-Za-z_-]*-\([0-9][0-9.-]*\).*/\1/p');
 echo "MLX_VER=$V";
 echo "KREL=$(uname -r)";
 """
 
 
-def classify_dpdk25_rdma_stack(mlx_ver, krel):
-    """Return ("bad"|"warn"|"good", reason) for DPDK 25 ibv_import_device support."""
+def _mlx5_ver_is_inbox(mlx_ver, krel):
+    # Inbox mlx5_core reports "5.0-0" (older kernels) or the kernel release
+    # (e.g. EL8 "4.18.0-553.69.1"); neither is an MLNX_OFED version.
+    if not mlx_ver or mlx_ver.startswith("5.0-0"):
+        return True
+    base = re.match(r"^\d+\.\d+\.\d+-[\d.]+\d", krel or "")
+    return bool(base and (mlx_ver.startswith(base.group(0)) or base.group(0).startswith(mlx_ver)))
+
+
+def classify_dpdk25_rdma_stack(mlx_ver, krel, mlx_src=""):
+    """Return ("bad"|"warn"|"good", reason) for DPDK 25 ibv_import_device support.
+
+    mlx_src: "inbox" / "ofed" from the mlx5_core module path; anything else
+    falls back to recognising inbox version strings.
+    """
     mlx_ver = (mlx_ver or "").strip()
     krel = (krel or "").strip()
-    m = re.match(r"^(\d+)\.(\d+)", mlx_ver)
-    if m:
+    mlx_src = (mlx_src or "").strip()
+    inbox = mlx_src == "inbox" or (mlx_src != "ofed" and _mlx5_ver_is_inbox(mlx_ver, krel))
+    if not inbox:
+        m = re.match(r"^(\d+)\.(\d+)", mlx_ver)
+        if not m:
+            return "warn", f"MLNX_OFED/DOCA driver with unrecognised version ({mlx_ver or 'unknown'})"
         major, minor = int(m.group(1)), int(m.group(2))
         # MLNX_OFED 4.x/5.x numbering; DOCA-era versions (23.x+, 2607.x) are fine
         if major < 20 and (major, minor) < (5, 2):
@@ -2737,7 +2764,9 @@ def check_dpdk25_rdma_import(host_name, result):
     if not ports:
         GOOD(f"Host {host_name}: no mlx5 Ethernet RDMA devices, DPDK 25 import check not applicable")
         return
-    level, reason = classify_dpdk25_rdma_stack(values.get("MLX_VER"), values.get("KREL"))
+    level, reason = classify_dpdk25_rdma_stack(
+        values.get("MLX_VER"), values.get("KREL"), values.get("MLX_SRC")
+    )
     msg = (
         f"Host {host_name}: mlx5 Ethernet devices ({ports}) on {reason} likely lack "
         f"ibv_import_device support required by DPDK 25; DPDK on these ports will fail "
