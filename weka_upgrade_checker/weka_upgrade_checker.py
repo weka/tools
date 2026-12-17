@@ -136,7 +136,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.14.4"
+pg_version = "1.14.5"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -2678,6 +2678,97 @@ def check_os_kernel(host_name, result):
         GOOD(f"Host {host_name}: kernel level supports upgrade")
 
 
+# WEKAPP-715100: from 5.1.30 the default DPDK is 25, whose mlx5 PMD calls
+# ibv_import_device() for every port. That needs the kernel uverbs method
+# UVERBS_METHOD_QUERY_CONTEXT (upstream v5.9; RHEL 8.6 inbox 4.18.0-372).
+# Older stacks (MLNX_OFED < 5.2, EL7 3.10) return EPROTONOSUPPORT, the port
+# never spawns (NICNotFound) and DPDK mounts / backends fail to come up.
+DPDK25_RDMA_IMPORT_MIN_TARGET = "5.1.30"
+DPDK25_RDMA_IMPORT_CMD = r"""
+ETH="";
+for d in /sys/class/infiniband/*; do
+    [ -e "$d" ] || continue;
+    drv=$(basename "$(readlink -f "$d/device/driver")" 2>/dev/null);
+    [ "$drv" = "mlx5_core" ] || continue;
+    [ "$(cat "$d/ports/1/link_layer" 2>/dev/null)" = "Ethernet" ] && ETH="$ETH $(basename "$d")";
+done;
+echo "MLX5_ETH=${ETH# }";
+V=$(cat /sys/module/mlx5_core/version 2>/dev/null);
+[ -z "$V" ] && V=$(ofed_info -s 2>/dev/null | sed -n 's/^[A-Za-z_-]*-\([0-9][0-9.-]*\).*/\1/p');
+echo "MLX_VER=$V";
+echo "KREL=$(uname -r)";
+"""
+
+
+def classify_dpdk25_rdma_stack(mlx_ver, krel):
+    """Return ("bad"|"warn"|"good", reason) for DPDK 25 ibv_import_device support."""
+    mlx_ver = (mlx_ver or "").strip()
+    krel = (krel or "").strip()
+    m = re.match(r"^(\d+)\.(\d+)", mlx_ver)
+    if m:
+        major, minor = int(m.group(1)), int(m.group(2))
+        # MLNX_OFED 4.x/5.x numbering; DOCA-era versions (23.x+, 2607.x) are fine
+        if major < 20 and (major, minor) < (5, 2):
+            return "bad", f"MLNX_OFED {mlx_ver} (< 5.2)"
+        return "good", f"MLNX_OFED/DOCA {mlx_ver}"
+    k = re.match(r"^(\d+)\.(\d+)", krel)
+    if not k:
+        return "warn", f"unable to determine OFED or kernel version ({krel or 'unknown'})"
+    kv = (int(k.group(1)), int(k.group(2)))
+    if kv >= (5, 9):
+        return "good", f"inbox kernel {krel}"
+    if kv == (4, 18):
+        el = re.match(r"^4\.18\.0-(\d+)", krel)
+        if el and int(el.group(1)) >= 372:
+            return "good", f"inbox kernel {krel}"
+        return "warn", f"inbox kernel {krel} (older than RHEL 8.6, not verified)"
+    if kv < (4, 0):
+        return "bad", f"inbox kernel {krel}"
+    return "warn", f"inbox kernel {krel} (< 5.9, vendor backports not verified)"
+
+
+def check_dpdk25_rdma_import(host_name, result):
+    values = {}
+    for line in result.splitlines():
+        if "=" in line:
+            key, val = line.split("=", 1)
+            values[key.strip()] = val.strip()
+    ports = values.get("MLX5_ETH", "")
+    if not ports:
+        GOOD(f"Host {host_name}: no mlx5 Ethernet RDMA devices, DPDK 25 import check not applicable")
+        return
+    level, reason = classify_dpdk25_rdma_stack(values.get("MLX_VER"), values.get("KREL"))
+    msg = (
+        f"Host {host_name}: mlx5 Ethernet devices ({ports}) on {reason} likely lack "
+        f"ibv_import_device support required by DPDK 25; DPDK on these ports will fail "
+        f"with NICNotFound after upgrade. Upgrade MLNX_OFED/DOCA or the OS before "
+        f"upgrading, or contact Customer Success (WEKAPP-715100)"
+    )
+    if level == "bad":
+        BAD(msg)
+    elif level == "warn":
+        WARN(msg)
+    else:
+        GOOD(f"Host {host_name}: {reason} supports DPDK 25 mlx5 device import")
+
+
+def run_dpdk25_rdma_import_check(hosts, ssh_identity, target_version):
+    if not target_version or V(target_version) < V(DPDK25_RDMA_IMPORT_MIN_TARGET):
+        return
+    INFO("CHECKING MLX5 RDMA STACK SUPPORTS DPDK 25 DEVICE IMPORT")
+    results = parallel_execution(
+        hosts,
+        [DPDK25_RDMA_IMPORT_CMD],
+        use_check_output=True,
+        ssh_identity=ssh_identity,
+    )
+    for host_name, result in results:
+        if result is not None:
+            check_dpdk25_rdma_import(host_name, result)
+        else:
+            WARN(f"Unable to determine mlx5 OFED/kernel version on Host: {host_name}")
+
+
 def check_kernel_arguments(host_name, result, target_weka_version):
     known_issues = {}
     found_any_problem = False
@@ -3228,6 +3319,8 @@ def backend_host_checks(
             )
         else:
             WARN(f"Unable to determine Host: {host_name} OS version")
+
+    run_dpdk25_rdma_import_check(ssh_bk_hosts, ssh_identity, target_version)
 
     connection_counts = {}
 
@@ -3893,6 +3986,8 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
             )
         else:
             WARN(f"Unable to determine Host: {host_name} OS version")
+
+    run_dpdk25_rdma_import_check(ssh_cl_hosts, ssh_identity, target_version)
 
     if V("4.2.6") <= V(weka_version) <= V("4.2.10"):
         INFO("VALIDATING OS KERNEL UPGRADE ELIGIBILITY")
