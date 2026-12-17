@@ -178,6 +178,19 @@ HPE:
       ProcHyperthreading: Enabled
 Supermicro:
   AMD:
+    ASG-1115S-NE316R: &asg1115s_ne316r
+      #WorkloadProfile: I/O
+      CorePerformanceBoost: Auto
+      SecureBootEnable: false
+      SMTControl: Disabled
+      SR_IOVSupport: Enabled
+      IOMMU: Enabled
+      GlobalC_stateControl: Disabled
+      DFCstates: Disabled
+      NUMANodesPerSocket: Auto
+      ACPISRATL3CacheAsNUMADomain: Disabled
+      DeterminismControl: Manual
+    ASG-1115S-NE316R-HI005: *asg1115s_ne316r
     AS -1115CS-TNR:
       ACPISRATL3CacheAsNUMADomain_0099: Disabled
       DFCstates_7103: Disabled
