@@ -136,7 +136,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.14.5"
+pg_version = "1.14.6"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -172,24 +172,58 @@ num_warn = 0
 num_bad = 0
 num_good = 0
 
-# One record per verdict, for --json. A check's id is its section heading, so it stays the same across runs.
+# One record per verdict, for --json. A section's check_id stays the same when its heading is reworded;
+# a verdict passes check= when its section holds more than one check.
 check_results = []
 current_section = None
+current_check_id = None
 current_detail = None
+current_object = None
 source_version = None
 json_output_path = None
 # The JSON is written on any exit, a crash included; only a run that reaches finish() is complete.
 run_completed = False
 
 
-def _record(verdict, text):
+# The product rule a check copies, as <component>:<function>, so its verdict can be compared with the product's.
+CHECK_MIRRORS = {
+    "rebuild": "upgrade:verifyNoRebuild",
+    "active-unwritable-drives": "upgrade:verifyAllDisksWritable",
+    "backend-available-memory": "upgrade:verifyAvailableMemory",
+    "backend-data-dir-space": "agent:ensure_available_space",
+    "hugepage-max-map-count": "resources:ensureMaxMapCount",
+    "clean-fsck-intermediate-hop": "upgrade:verifyCleanFsckSinceLastUpgrade",
+    "clean-fsck-since-upgrade": "upgrade:verifyCleanFsckSinceLastUpgrade",
+}
+
+
+def _record(verdict, text, check=None, obj=None, remediation=None):
+    section_id = current_check_id or re.sub(r"[^a-z0-9]+", "-", (current_section or "general").lower()).strip("-")
+    check_id = f"{section_id}.{check}" if check else section_id
+    if obj is not None:
+        obj = {"type": obj[0], "name": str(obj[1])}
     check_results.append({
-        "id": re.sub(r"[^a-z0-9]+", "-", (current_section or "general").lower()).strip("-"),
+        "id": check_id,
         "section": current_section,
         "detail": current_detail,
+        "object": obj or current_object,
         "verdict": verdict,
         "message": text,
+        "remediation": remediation,
+        "mirrors": CHECK_MIRRORS.get(check_id, CHECK_MIRRORS.get(section_id)),
     })
+
+
+def per_host(items):
+    """Iterate (host, ...) items with each verdict recorded against that host until the loop ends."""
+    global current_object
+    saved = current_object
+    try:
+        for item in items:
+            current_object = {"type": "host", "name": str(item[0])}
+            yield item
+    finally:
+        current_object = saved
 
 
 def ECHO(text):
@@ -197,10 +231,10 @@ def ECHO(text):
     print(f"{colors.OKPURPLE}{' ' * 9}ℹ️  {wrapped_text}{colors.ENDC}")
     logging.info(wrapped_text)
 
-def INFO(text, section=True):
-    global current_section, current_detail
+def INFO(text, section=True, check_id=None):
+    global current_section, current_check_id, current_detail
     if section:
-        current_section, current_detail = text.strip(), None
+        current_section, current_check_id, current_detail = text.strip(), check_id, None
     nl = "\n"
     wrapped_text = textwrap.fill(text, width=150, subsequent_indent="          ")
     print(f"{colors.OKPURPLE}{nl}{wrapped_text}{nl}{colors.ENDC}")
@@ -223,35 +257,35 @@ def INFO2(text, as_detail=True):
     logging.info(wrapped_text)
 
 
-def GOOD(text):
+def GOOD(text, **where):
     global num_good
     wrapped_text = textwrap.fill(text, width=150, subsequent_indent="          ")
     print(f"{colors.OKGREEN}{' ' * 5}✅  {wrapped_text}{colors.ENDC}")
     logging.info(wrapped_text)
     num_good += 1
-    _record("pass", text)
+    _record("pass", text, **where)
 
 
-def WARN(text):
+def WARN(text, **where):
     wrapped_text = textwrap.fill(text, width=150, subsequent_indent="          ")
     global num_warn
     print(f"{colors.WARNING}{' ' * 5}⚠️  {wrapped_text}{colors.ENDC}")
     logging.warning(wrapped_text)
     num_warn += 1
-    _record("warn", text)
+    _record("warn", text, **where)
 
 
-def WARN2(text):
+def WARN2(text, **where):
     nl = "\n"
     wrapped_text = textwrap.fill(text, width=150, subsequent_indent="          ")
     global num_warn
     print(f"{colors.WARNING}{' ' * 5}{wrapped_text}{nl}{colors.ENDC}")
     logging.warning(wrapped_text)
     num_warn += 1
-    _record("warn", text)
+    _record("warn", text, **where)
 
 
-def BAD(text):
+def BAD(text, **where):
     global num_bad
     indent = "          "
     # Wrap each explicitly-separated line on its own so caller-supplied "\n" line
@@ -264,7 +298,7 @@ def BAD(text):
     print(f"{colors.FAIL}{' ' * 5}❌  {wrapped_text}{colors.ENDC}")
     logging.debug("\n".join(wrapped_lines))
     num_bad += 1
-    _record("fail", text)
+    _record("fail", text, **where)
 
 
 _GLYPHS = "=4yZulGa0BSe0lmdlJnYgUGbvh2dgUGa0Byb05WagQ3buBSZydSdvlHImlGIv5WayVGZ1REIsVEIy9GIsIXZkVHRgwCa1BicvBCLzNXZuVGZ1REIzlGSgwCa1BCLy9GI0FGa0BCL39mbrBSdvlFIuUWbgwGbhNGI19WegQXYodHIzdCdhhGdg82Ug4SZkVHRgUGa0BSbnkEIuk2azd3biVGTg4icNBSZydSdvlFIucSarN3dvJWZMBiLy10JgQ3buBSbhBSS"
@@ -470,7 +504,7 @@ def get_online_version():
 
 
 def check_pg_version():
-    INFO("VERIFYING IF RUNNING LATEST VERSION OF WEKA UPGRADE CHECKER")
+    INFO("VERIFYING IF RUNNING LATEST VERSION OF WEKA UPGRADE CHECKER", check_id="checker-latest-version")
     online_version = get_online_version()
 
     if online_version:
@@ -525,7 +559,7 @@ def major_version_upgrade_check(weka_version, target_version):
     if source is None or target is None:
         return
 
-    INFO("CHECKING FOR KNOWN BEHAVIORAL CHANGES")
+    INFO("CHECKING FOR KNOWN BEHAVIORAL CHANGES", check_id="known-behavioral-changes")
     crosses_major = target.major > source.major
     to_5_1 = (target.major, target.minor) == (5, 1) and source < V("5.1")
     if crosses_major:
@@ -554,7 +588,7 @@ def major_version_upgrade_check(weka_version, target_version):
 
 
 def check_open_upgrade_phase(weka_info):
-    INFO("CHECKING FOR AN UNFINISHED UPGRADE")
+    INFO("CHECKING FOR AN UNFINISHED UPGRADE", check_id="unfinished-upgrade")
     upgrade_info = weka_info.get("upgrade_info")
     if not isinstance(upgrade_info, dict):
         GOOD("This release does not report upgrade phases; skipped")
@@ -634,7 +668,7 @@ def full_buckets(buckets):
 
 
 def check_bucket_fill():
-    INFO("CHECKING BUCKET FILL LEVEL")
+    INFO("CHECKING BUCKET FILL LEVEL", check_id="bucket-fill")
     try:
         buckets = json.loads(
             subprocess.check_output(["weka", "cluster", "bucket", "-J"], stderr=subprocess.STDOUT)
@@ -660,7 +694,7 @@ def check_bucket_fill():
 
 
 def weka_cluster_checks(target_version):
-    INFO("VERIFYING WEKA AGENT STATUS")
+    INFO("VERIFYING WEKA AGENT STATUS", check_id="agent-status")
     weka_agent_service = subprocess.call(
         ["sudo", "service", "weka-agent", "status"],
         stdout=subprocess.DEVNULL,
@@ -680,7 +714,7 @@ def weka_cluster_checks(target_version):
     else:
         GOOD("WEKA agent service is running")
 
-    INFO("VERIFYING WEKA LOCAL CONTAINER STATUS")
+    INFO("VERIFYING WEKA LOCAL CONTAINER STATUS", check_id="local-container-status")
     running_container = []
     con_status = None
     last_error = None
@@ -715,7 +749,7 @@ def weka_cluster_checks(target_version):
             BAD("WEKA local container is NOT running, cannot continue")
             sys.exit(1)
 
-    INFO("WEKA USER LOGIN TEST")
+    INFO("WEKA USER LOGIN TEST", check_id="user-login")
     p = run(["weka", "status"], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     if p.returncode != 0:
         BAD("Please log in using weka user login first, cannot continue")
@@ -727,7 +761,7 @@ def weka_cluster_checks(target_version):
         """Remove non-numeric suffixes from version string to use with python3.10"""
         return version_string.split("-")[0]
 
-    INFO("WEKA IDENTIFIED")
+    INFO("WEKA IDENTIFIED", check_id="weka-identified")
     weka_info = json.loads(subprocess.check_output(["weka", "status", "-J"]))
     cluster_name = weka_info["name"]
     weka_status = weka_info["status"]
@@ -741,14 +775,14 @@ def weka_cluster_checks(target_version):
     GOOD(f"CLUSTER:{cluster_name} STATUS:{weka_status} VERSION:{weka_versions} UUID:{uuid}\n")
 
     if any(c.isalpha() for c in weka_versions) and not weka_versions.endswith("-hcfs"):
-        INFO("CHECKING WEKA HOTFIX VERSION")
+        INFO("CHECKING WEKA HOTFIX VERSION", check_id="hotfix-version")
         WARN(f"The cluster may be running a specialized hotfix version of WEKA {weka_versions}; confirm that required hotfixes are included in upgrade target version.")
 
     weka_version = clean_version_string(weka_versions)
     global source_version
     source_version = weka_version
 
-    INFO("VALIDATING SOURCE AND TARGET VERSIONS")
+    INFO("VALIDATING SOURCE AND TARGET VERSIONS", check_id="source-target-versions")
     if V(weka_version) < V("4.2.0"):
         BAD(f"This version of the WEKA upgrade checker will not work with clusters running releases older than 4.2.0.\n" \
              "Please contact the WEKA Customer Success Team for assistance.")
@@ -772,7 +806,7 @@ def weka_cluster_checks(target_version):
             # mid-upgrade it can hold more than one release.
             self.versions = list(machine_json["versions"])
 
-    INFO("CHECKING FOR WEKA ALERTS")
+    INFO("CHECKING FOR WEKA ALERTS", check_id="alerts")
     try:
         # Capture output and decode safely
         weka_alerts_json_string = (
@@ -823,7 +857,7 @@ def weka_cluster_checks(target_version):
         WARN("Failed to decode WEKA alerts JSON")
 
 
-    INFO("VERIFYING CUSTOM SSL_CERT_FILE")
+    INFO("VERIFYING CUSTOM SSL_CERT_FILE", check_id="custom-ssl-cert-file")
     try:
         file_path = os.path.abspath(f"/opt/weka/dist/release/{weka_versions}.spec")
         with open(file_path, "r") as file:
@@ -835,7 +869,7 @@ def weka_cluster_checks(target_version):
     except FileNotFoundError:
         BAD("Unable to determine if SSL_CERT_FILE is defined.")
 
-    INFO("VALIDATING SSL CERT KEY SIZE")
+    INFO("VALIDATING SSL CERT KEY SIZE", check_id="ssl-cert-key-size")
     if V(weka_version) >= V("4.2.7"):
         cert = os.path.abspath("/opt/weka/data/drives0/tls/certificate.pem")
         if not os.path.exists(cert):
@@ -868,7 +902,7 @@ def weka_cluster_checks(target_version):
             except subprocess.CalledProcessError:
                 WARN("Failed to read the certificate. Ensure the file path is correct and openssl is installed.")
 
-    INFO("CHECKING REBUILD STATUS")
+    INFO("CHECKING REBUILD STATUS", check_id="rebuild")
     rebuild_status = json.loads(
         subprocess.check_output(["weka", "status", "rebuild", "-J"])
     )
@@ -877,10 +911,11 @@ def weka_cluster_checks(target_version):
         GOOD("No rebuild in progress")
     else:
         # The NDU refuses to start during a rebuild (verifyNoRebuild).
-        BAD(f'Rebuild in progress - {rebuild_pct} complete')
+        BAD(f'Rebuild in progress - {rebuild_pct} complete',
+            remediation="Wait for the rebuild to finish, then re-run the checker")
 
 
-    INFO("VERIFYING WEKA BACKEND MACHINES")
+    INFO("VERIFYING WEKA BACKEND MACHINES", check_id="backend-machines")
     weka_bk_servers = [
         Machine(machine_json)
         for machine_json in json.loads(
@@ -913,7 +948,7 @@ def weka_cluster_checks(target_version):
         printlist(down_bk_servers, 3)
 
 
-    INFO("VERIFYING WEKA CLIENT MACHINES")
+    INFO("VERIFYING WEKA CLIENT MACHINES", check_id="client-machines")
     weka_cl_servers = [
         Machine(machine_json)
         for machine_json in json.loads(
@@ -945,7 +980,7 @@ def weka_cluster_checks(target_version):
         WARN2(f"Unhealthy client hosts detected\n")
         printlist(down_cl_servers, 3)
 
-    INFO("Validating all containers are on the same version")
+    INFO("Validating all containers are on the same version", check_id="containers-same-version")
     container_versions = [host.sw_release_string for host in backend_hosts] # 4.0+
 
     unique_versions = set(container_versions)
@@ -959,7 +994,7 @@ def weka_cluster_checks(target_version):
 
     check_open_upgrade_phase(weka_info)
 
-    INFO("Validating compute processes avg CPU utilization")
+    INFO("Validating compute processes avg CPU utilization", check_id="compute-cpu-utilization")
     spinner = Spinner("  Processing Data   ", color=colors.OKCYAN)
     spinner.start()
     try:
@@ -1015,7 +1050,7 @@ def weka_cluster_checks(target_version):
     spinner.stop()
 
 
-    INFO("Validating client target version")
+    INFO("Validating client target version", check_id="client-target-version")
     client_target_verion = (
         subprocess.check_output(
             ["weka", "cluster", "client-target-version", "show"] # 4.2+
@@ -1042,10 +1077,10 @@ def weka_cluster_checks(target_version):
     )
 
     if pre_1eib and post_1eib:
-        INFO("Validating whether overrides are needed for upgrade")
+        INFO("Validating whether overrides are needed for upgrade", check_id="overrides-needed-for-upgrade")
         WARN("Before upgrading drives and compute containers, run: weka debug override add --key rpc.exception.version --value 1 --force. Remove the override once the upgrade has completed.")
 
-    INFO("Validating memory to SSD capacity ratio for upgrade")
+    INFO("Validating memory to SSD capacity ratio for upgrade", check_id="memory-to-ssd-ratio")
     total_compute_memory = sum(
         host.memory
         for host in backend_hosts
@@ -1060,7 +1095,7 @@ def weka_cluster_checks(target_version):
         else:
             GOOD("Memory to SSD ratio validation ok")
 
-    INFO("CHECKING CLIENT COMPATIBLE VERSIONS")
+    INFO("CHECKING CLIENT COMPATIBLE VERSIONS", check_id="client-compatible-versions")
     target_v = _parse_sw_version(target_version)
     min_client = _min_client_version(target_version)
     min_client_v = _parse_sw_version(min_client)
@@ -1105,7 +1140,7 @@ def weka_cluster_checks(target_version):
             else:
                 GOOD(f"All client versions are within {min_client} - {target_version}")
 
-    INFO("VERIFYING WEKA PROCESS STATUS")
+    INFO("VERIFYING WEKA PROCESS STATUS", check_id="process-status")
     weka_nodes = json.loads(subprocess.check_output(["weka", "cluster", "nodes", "-J"]))
     down_node = []
     for node in weka_nodes:
@@ -1129,7 +1164,7 @@ def weka_cluster_checks(target_version):
     )
 
     # need to check element names
-    INFO("VERIFYING WEKA FS SNAPSHOTS UPLOAD STATUS")
+    INFO("VERIFYING WEKA FS SNAPSHOTS UPLOAD STATUS", check_id="snapshot-upload-status")
     weka_snapshot = json.loads(
         subprocess.check_output(["weka", "fs", "snapshot", "-J"])
     )
@@ -1154,7 +1189,7 @@ def weka_cluster_checks(target_version):
         printlist(snap_upload, 5)
 
     if V("4.2.12") <= V(target_version) <= V("4.4"):
-        INFO("VERIFYING SNAPSHOT BUCKET COUNT")
+        INFO("VERIFYING SNAPSHOT BUCKET COUNT", check_id="snapshot-bucket-count")
         snap_layers = json.loads(
             subprocess.check_output(
                 [
@@ -1178,7 +1213,7 @@ def weka_cluster_checks(target_version):
 
     backend_ips = [*{bkhost.ip for bkhost in backend_hosts}]
 
-    INFO("CHECKING FOR SMALL WEKA FILE SYSTEMS")
+    INFO("CHECKING FOR SMALL WEKA FILE SYSTEMS", check_id="small-filesystems")
     wekafs = json.loads(subprocess.check_output(["weka", "fs", "-J"]))
     small_wekafs = []
     for fs in wekafs:
@@ -1197,7 +1232,7 @@ def weka_cluster_checks(target_version):
         WARN2(f"Found small file systems\n")
         printlist(small_wekafs, 5)
 
-    INFO("VERIFYING WEKA CLUSTER DRIVE STATUS")
+    INFO("VERIFYING WEKA CLUSTER DRIVE STATUS", check_id="drive-status")
     weka_drives = json.loads(
         subprocess.check_output(["weka", "cluster", "drive", "-J"])
     )
@@ -1218,7 +1253,7 @@ def weka_cluster_checks(target_version):
         WARN2(f"The following drives are not active\n")
         printlist(bad_drive, 5)
 
-    INFO("CHECKING FOR ACTIVE UNWRITABLE DRIVES")
+    INFO("CHECKING FOR ACTIVE UNWRITABLE DRIVES", check_id="active-unwritable-drives")
     active_unwritable_drives = []
     for drive in weka_drives:
         if drive["status"] == "ACTIVE" and drive["writable"] == "Unwritable":
@@ -1234,13 +1269,14 @@ def weka_cluster_checks(target_version):
         GOOD(f"All drives are active and writable")
     else:
         # The NDU refuses to start with an unwritable drive (verifyAllDisksWritable).
-        BAD(f"The following drives are active but not writable\n")
+        BAD(f"The following drives are active but not writable\n",
+            remediation="Make every active drive writable (or deactivate it) before the upgrade")
         printlist(active_unwritable_drives, 5)
 
     check_bucket_fill()
 
     if V("4.0") <= V(weka_version) < V("4.2.1"):
-        INFO("VERIFYING DRIVES CONFIGURATION")
+        INFO("VERIFYING DRIVES CONFIGURATION", check_id="drives-configuration")
         weka_drives = json.loads(
             subprocess.check_output(["weka", "debug", "config", "show", "disks"])
         )
@@ -1277,7 +1313,7 @@ def weka_cluster_checks(target_version):
                     )
                 )
 
-    INFO("VERIFYING DUPLICATE BACKEND CONTAINER CORE CPU IDS")
+    INFO("VERIFYING DUPLICATE BACKEND CONTAINER CORE CPU IDS", check_id="duplicate-backend-core-ids")
 
     backend_host_names = [*{bkhost.hostname for bkhost in backend_hosts}]
 
@@ -1344,7 +1380,7 @@ def weka_cluster_checks(target_version):
     ):
         GOOD(f"No misconfigured core IDs found.")
 
-    INFO("VERIFYING WEKA TRACES STATUS")
+    INFO("VERIFYING WEKA TRACES STATUS", check_id="traces-status")
     weka_traces = json.loads(
         subprocess.check_output(["weka", "debug", "traces", "status", "-J"]) # 3.10+
     )
@@ -1355,7 +1391,7 @@ def weka_cluster_checks(target_version):
             'WEKA traces are NOT enabled, enable WEKA traces using "weka debug traces start"'
         )
 
-    INFO("CHECKING FOR MANUAL WEKA OVERRIDES")
+    INFO("CHECKING FOR MANUAL WEKA OVERRIDES", check_id="manual-overrides")
     override_list = []
     manual_overrides = json.loads(
         subprocess.check_output(["weka", "debug", "override", "list", "-J"]) # 3.9+
@@ -1364,7 +1400,9 @@ def weka_cluster_checks(target_version):
         WARN("Manual WEKA overrides found\n")
         for override in manual_overrides:
             if override["key"]=="net.ping.duration" and V(target_version) >= V("5.1.40"):
-                BAD("Override net.ping.duration is present. The units for the value will change from milliseconds to seconds in the target version.")
+                BAD("Override net.ping.duration is present. The units for the value will change from milliseconds to seconds in the target version.",
+                    check="net-ping-duration", obj=("override", "net.ping.duration"),
+                    remediation="Remove the override, or convert its value to seconds, before the upgrade")
 
             override_list += [
                 override["override_id"],
@@ -1381,7 +1419,9 @@ def weka_cluster_checks(target_version):
         printlist(override_list, 5)
 
     for key, reason in harmful_overrides(manual_overrides):
-        WARN(f"Override {key} is set: it {reason}. Remove it before the upgrade unless WEKA Customer Success asked for it")
+        WARN(f"Override {key} is set: it {reason}. Remove it before the upgrade unless WEKA Customer Success asked for it",
+             check="harmful", obj=("override", key),
+             remediation="Remove the override before the upgrade unless WEKA Customer Success asked for it")
 
 
     # WEKAPP-578864
@@ -1391,7 +1431,7 @@ def weka_cluster_checks(target_version):
                 stderr=subprocess.DEVNULL
             )
         )
-        INFO("CHECKING FOR WEKA CATALOG INDEXING ENABLED")
+        INFO("CHECKING FOR WEKA CATALOG INDEXING ENABLED", check_id="catalog-indexing")
         if catalog.get("indexEnabled", False):
             BAD("Catalog indexing must be disabled before upgrades (weka catalog config update --index-enabled false).")
         else:
@@ -1400,7 +1440,7 @@ def weka_cluster_checks(target_version):
         pass
 
 
-    INFO("CHECKING FOR WEKA CLUSTER TASKS")
+    INFO("CHECKING FOR WEKA CLUSTER TASKS", check_id="cluster-tasks")
     bg_task = []
     cluster_tasks = json.loads(
         subprocess.check_output(["weka", "cluster", "tasks", "-J"]) # 4.0+
@@ -1412,7 +1452,9 @@ def weka_cluster_checks(target_version):
 
             # WEKAPP-578864
             if task["type"] in ("CATALOG_INGEST", "CATALAOG_INGEST", "CATALOG_METADATA_DELETE", "CATALOG_METADATA_DELETE_ALL"):
-                BAD("Catalog tasks are running. These must complete before the upgrade can continue.")
+                BAD("Catalog tasks are running. These must complete before the upgrade can continue.",
+                    check="catalog", obj=("task", _jget(task, "id", "task_id")),
+                    remediation="Wait for the catalog tasks to complete, then re-run the checker")
 
     if not bg_task:
         GOOD("No unexpected WEKA cluster tasks running")
@@ -1423,10 +1465,13 @@ def weka_cluster_checks(target_version):
     for task in aborting_tasks(cluster_tasks):
         BAD(
             f"{task.get('type')} task {_jget(task, 'id', 'task_id')} is ABORTING. Wait until it has aborted "
-            "before the upgrade (WEKAPP-686232)"
+            "before the upgrade (WEKAPP-686232)",
+            check="aborting",
+            obj=("task", _jget(task, "id", "task_id")),
+            remediation="Wait until the task has aborted, then re-run the checker",
         )
 
-    INFO("CHECKING FOR WEKA BLACKLISTED NODES")
+    INFO("CHECKING FOR WEKA BLACKLISTED NODES", check_id="blacklisted-nodes")
     blacklist = []
     # 4.x: nodes.blacklisted; 6.x: processes.banned
     _bl_src = _jget(weka_info, "nodes", "processes", default={}) or {}
@@ -1450,7 +1495,7 @@ def weka_cluster_checks(target_version):
         printlist(blacklist, 5)
 
     if V(weka_version) < V("4.2.7"):
-        INFO("CHECKING WEKA STATS RETENTION")
+        INFO("CHECKING WEKA STATS RETENTION", check_id="stats-retention")
         stats_retention = json.loads(
             subprocess.check_output(["weka", "stats", "retention", "status", "-J"])
         )
@@ -1463,7 +1508,7 @@ def weka_cluster_checks(target_version):
                 + f'{int(stats_retention["retention_secs"] / 86400)}"'
             )
 
-    INFO("VERIFYING HOSTS MACHINE IDENTIFIERS")
+    INFO("VERIFYING HOSTS MACHINE IDENTIFIERS", check_id="machine-identifiers")
     spinner = Spinner("  Retrieving Data  ", color=colors.OKCYAN)
     spinner.start()
 
@@ -1509,7 +1554,7 @@ def weka_cluster_checks(target_version):
     if s3_status:
         bad_s3_hosts = []
         failed_s3host = []
-        INFO("CHECKING WEKA S3 CLUSTER HEALTH")
+        INFO("CHECKING WEKA S3 CLUSTER HEALTH", check_id="s3-cluster-health")
         s3_cluster_hosts = json.loads(
             subprocess.check_output(["weka", "s3", "cluster", "status", "-J"])
         )
@@ -1543,7 +1588,7 @@ def weka_cluster_checks(target_version):
                 WARN(f'Host: {host_info["id"]} {host_info["hostname"]} {host_info["ip"]} {host_info["version"]} {host_info["mode"]}')
 
     if s3_status:
-        INFO("CHECKING WEKA S3 MOUNT OPTIONS")
+        INFO("CHECKING WEKA S3 MOUNT OPTIONS", check_id="s3-mount-options")
         s3_mount_options = json.loads(
             subprocess.check_output(["weka", "s3", "cluster", "-J"])
         )
@@ -1555,7 +1600,7 @@ def weka_cluster_checks(target_version):
 
 
         if V(target_version) >= V("4.4.9"):
-            INFO("CHECKING WEKA S3 BUCKET LIFECYCLE RULES COMPLIANCE")
+            INFO("CHECKING WEKA S3 BUCKET LIFECYCLE RULES COMPLIANCE", check_id="s3-lifecycle-rules")
             try:
                 bucket_list_output = subprocess.check_output(
                     ["weka", "s3", "bucket", "list", "-J"], text=True
@@ -1631,7 +1676,7 @@ def weka_cluster_checks(target_version):
     if nfs_server_hosts:
         if V(target_version) < V("4.4.3"):
             if len(nfs_server_hosts) != 0:
-                INFO("CHECKING WEKA NFS CUSTOM OPTIONS")
+                INFO("CHECKING WEKA NFS CUSTOM OPTIONS", check_id="nfs-custom-options")
                 custom_options = json.loads(
                     subprocess.check_output(["weka", "nfs", "custom-options", "-J"])
                 )
@@ -1640,7 +1685,7 @@ def weka_cluster_checks(target_version):
                 else:
                     GOOD(f"No custom NFS options specified")
 
-        INFO("CHECKING WEKA NFS CONFIG FS")
+        INFO("CHECKING WEKA NFS CONFIG FS", check_id="nfs-config-fs")
         output = subprocess.check_output(
             ["weka", "nfs", "global-config", "show", "-J"], text=True
         )
@@ -1651,7 +1696,7 @@ def weka_cluster_checks(target_version):
         else:
             GOOD(f"NFS config_fs defined: {config['config_fs']}")
 
-        INFO("CHECKING WEKA NFS SERVER HEALTH")
+        INFO("CHECKING WEKA NFS SERVER HEALTH", check_id="nfs-server-health")
 
         if len(nfs_server_hosts) != 0:
             if nfs_server_hosts[0]["status"] == "OK":
@@ -1662,7 +1707,7 @@ def weka_cluster_checks(target_version):
                 WARN(f'NFS Server {nfs_server_hosts[0]["name"]} not OK')
 
             if nfs_server_hosts[0]["status"] != "Inactive":
-                INFO("CHECKING WEKA NFS SERVER HOST HEALTH")
+                INFO("CHECKING WEKA NFS SERVER HOST HEALTH", check_id="nfs-server-host-health")
                 all_nfs_hosts = []
 
                 for host in nfs_server_hosts[0]["ports"]:
@@ -1709,7 +1754,7 @@ def weka_cluster_checks(target_version):
     # Added 2025-11-22
     #  There may be CX-4 compatibility issues (see WEKAPP-540128)
     if V(target_version) >= V("5.0"):
-        INFO("CHECKING FOR CX-4 NICs")
+        INFO("CHECKING FOR CX-4 NICs", check_id="cx4-nics")
 
         cx4_found = False
         try:
@@ -1742,7 +1787,7 @@ def weka_cluster_checks(target_version):
         )
         config = json.loads(output)
         if config.get("enabled"):
-            INFO("CHECKING IF REMOTE TRACES ARE ENABLED")
+            INFO("CHECKING IF REMOTE TRACES ARE ENABLED", check_id="remote-traces")
             BAD("Remote traces are enabled. It is recommended that they be disabled by running: " \
                 "weka debug traces remote-endpoint disable")
 
@@ -1772,7 +1817,7 @@ def weka_cluster_checks(target_version):
     #  migration on tenants that own no network space (WEKAPP-641112), so only
     #  older targets get the WARN.
     if multi_org and V(target_version) >= V("5.1.0"):
-        INFO("CHECKING ORGANIZATION TO TENANT MIGRATION (MOUNT NETSPACE ACCESS)")
+        INFO("CHECKING ORGANIZATION TO TENANT MIGRATION (MOUNT NETSPACE ACCESS)", check_id="org-tenant-migration")
         migration_done = any("enforce_mount_netspace_access" in o for o in orgs)
         if migration_done:
             GOOD(
@@ -2193,7 +2238,7 @@ def evaluate_nfs_failover_risk(connection_counts, rpc_max_connections, good_nfs_
         )
         return
 
-    for host, count in connection_counts.items():
+    for host, count in per_host(connection_counts.items()):
         GOOD(f"  {host}: {count} NFS connections")
 
     total_connections = sum(connection_counts.values())
@@ -2238,7 +2283,7 @@ def mtu_mismatch_check(results):
     # SET of distinct MTU values matters for the verdict.
     nics_by_mtu = {}
 
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             WARN(f"Unable to determine dataplane NIC MTUs on Host: {host_name}")
             continue
@@ -2290,7 +2335,7 @@ def free_space_check_data(results):
     # "<container>:<avail_mb>:<used_mb>" line per running container.
     containers_by_host = {}
 
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             continue
         for line in str(result).splitlines():
@@ -2305,7 +2350,7 @@ def free_space_check_data(results):
                 continue
             containers_by_host.setdefault(host_name, []).append((name, avail_mb, used_mb))
 
-    for host_name, containers in containers_by_host.items():
+    for host_name, containers in per_host(containers_by_host.items()):
         if not containers:
             WARN(f"Insufficient data for host: {host_name}")
             continue
@@ -2583,7 +2628,7 @@ def find_key_secret(all_secrets):
 
 def compare_global_secrets(hosts_data, key_secret):
     missing_secrets = []
-    for host_name, result in hosts_data.items():
+    for host_name, result in per_host(hosts_data.items()):
         for container, secrets in result.items():
             secret_set = set(secrets)
             if not secret_set:  # If the secret set is empty
@@ -2784,14 +2829,14 @@ def check_dpdk25_rdma_import(host_name, result):
 def run_dpdk25_rdma_import_check(hosts, ssh_identity, target_version):
     if not target_version or V(target_version) < V(DPDK25_RDMA_IMPORT_MIN_TARGET):
         return
-    INFO("CHECKING MLX5 RDMA STACK SUPPORTS DPDK 25 DEVICE IMPORT")
+    INFO("CHECKING MLX5 RDMA STACK SUPPORTS DPDK 25 DEVICE IMPORT", check_id="mlx5-rdma-dpdk25")
     results = parallel_execution(
         hosts,
         [DPDK25_RDMA_IMPORT_CMD],
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is not None:
             check_dpdk25_rdma_import(host_name, result)
         else:
@@ -2881,7 +2926,7 @@ def host_port_connectivity(results):
 
         port_status_by_host[host].append(port_info)
 
-    for host, port_list in port_status_by_host.items():
+    for host, port_list in per_host(port_status_by_host.items()):
         INFO2(f"Checking WEKA port connectivity on host {host}:")
         for port_info in port_list:
             status, port = port_info.split()
@@ -2938,7 +2983,8 @@ def available_memory_check(host_name, result, num_containers=None):
             # The NDU refuses to start on this host (verifyAvailableMemory).
             BAD(
                 f"{host_name} has only {available_bytes / 2 ** 30:.2f}GiB available for {num_containers} containers "
-                f"(counted as {available_gib}GiB); the upgrade requires {min_required}GiB and will refuse to start"
+                f"(counted as {available_gib}GiB); the upgrade requires {min_required}GiB and will refuse to start",
+                remediation=f"Free memory on {host_name} until at least {min_required}GiB is available",
             )
         else:
             GOOD(f"{host_name} has {available_bytes / 2 ** 30:.2f}GiB available for {num_containers} containers — OK")
@@ -3277,14 +3323,14 @@ def check_hugepage_max_map_count(hosts, ssh_identity, target_version, host_type)
     ):
         return
 
-    INFO(f"CHECKING HUGEPAGE MAPPINGS AGAINST vm.max_map_count ON {host_type}")
+    INFO(f"CHECKING HUGEPAGE MAPPINGS AGAINST vm.max_map_count ON {host_type}", check_id="hugepage-max-map-count")
     results = parallel_execution(
         hosts,
         [HUGEPAGE_MAPPING_COMMAND],
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             WARN(f"Unable to determine hugepage mappings on Host: {host_name}")
         else:
@@ -3303,7 +3349,7 @@ def backend_host_checks(
     good_nfs_hosts,
     multi_org
 ):
-    INFO("CHECKING PASSWORDLESS SSH CONNECTIVITY")
+    INFO("CHECKING PASSWORDLESS SSH CONNECTIVITY", check_id="backend-passwordless-ssh")
     INFO("Testing passwordless SSH using backend IP addresses, then hostnames", section=False)
     results = parallel_execution(
         ssh_bk_hosts,
@@ -3312,7 +3358,7 @@ def backend_host_checks(
         use_call=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is not None:
             ssh_bk_hosts = ssh_check(host_name, result, ssh_bk_hosts)
         else:
@@ -3324,7 +3370,7 @@ def backend_host_checks(
         BAD(f"Unable to proceed, passwordless SSH not configured on any host")
         sys.exit(1)
 
-    INFO("CHECKING IF OS IS SUPPORTED ON BACKENDS")
+    INFO("CHECKING IF OS IS SUPPORTED ON BACKENDS", check_id="backend-os-supported")
     command = r"""
     echo "WEKA_KERNEL=$(uname -r)";
     echo "WEKA_ARCH=$(uname -m)";
@@ -3341,7 +3387,7 @@ def backend_host_checks(
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is not None:
             check_os_release(
                 host_name, result, target_version, backend=True
@@ -3354,7 +3400,7 @@ def backend_host_checks(
     connection_counts = {}
 
     if good_nfs_hosts:
-        INFO("CHECKING NUMBER OF NFS CONNECTIONS ON BACKENDS")
+        INFO("CHECKING NUMBER OF NFS CONNECTIONS ON BACKENDS", check_id="backend-nfs-connections")
         command = r"ss --no-header -t sport = :2049 | wc -l"
         results = parallel_execution(
             good_nfs_hosts,
@@ -3363,7 +3409,7 @@ def backend_host_checks(
             ssh_identity=ssh_identity,
         )
 
-        for host_name, result in results:
+        for host_name, result in per_host(results):
             if result is not None:
                 try:
                     count = int(result.strip())
@@ -3377,7 +3423,7 @@ def backend_host_checks(
         max_per_host = get_rpc_max_connections()
         evaluate_nfs_failover_risk(connection_counts, max_per_host, good_nfs_hosts)
 
-    INFO("CHECKING WEKA AGENT STATUS ON BACKENDS")
+    INFO("CHECKING WEKA AGENT STATUS ON BACKENDS", check_id="backend-agent-status")
     command = r"""
     if ! sudo service weka-agent status > /dev/null 2>&1; then
     # Fallback to checking with systemctl if the 'service' command fails
@@ -3396,20 +3442,20 @@ def backend_host_checks(
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is not None:
             weka_agent_check(host_name, result)
         else:
             WARN(f"Unable to determine Host: {host_name} weka-agent status")
 
-    INFO("CHECKING TIME DIFFERENCE ON BACKENDS")
+    INFO("CHECKING TIME DIFFERENCE ON BACKENDS", check_id="backend-time-difference")
     results = parallel_execution(
         ssh_bk_hosts,
         ["date --utc +%s"],
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is not None:
             time_check(host_name, result)
         else:
@@ -3423,7 +3469,7 @@ def backend_host_checks(
     #  text, since 6.x renames it from "NET DEVICE" to "Net Device". A NIC whose
     #  MTU is not kernel-readable (e.g. a DPDK-bound device with no netdev)
     #  reports 0 and is skipped; only NICs with a real MTU are compared.
-    INFO("CHECKING FOR MISMATCHED DATAPLANE NIC MTUS ON BACKENDS")
+    INFO("CHECKING FOR MISMATCHED DATAPLANE NIC MTUS ON BACKENDS", check_id="backend-dataplane-mtu")
     # The MTU is read only from each backend's sysfs: the check SSHes to
     # ssh_bk_hosts (backends only) and excludes protocol containers below, so
     # the compared set is strictly backend dataplane NICs. `weka cluster
@@ -3456,7 +3502,7 @@ def backend_host_checks(
     )
     mtu_mismatch_check(results)
 
-    INFO("CHECKING WEKA DATA DIRECTORY SPACE USAGE ON BACKENDS")
+    INFO("CHECKING WEKA DATA DIRECTORY SPACE USAGE ON BACKENDS", check_id="backend-data-dir-space")
     # Match the product's upgrade preflight (agent ensure_available_space, in
     # build/packages/agent/src/agent/api/upgrade.d):
     #
@@ -3500,7 +3546,7 @@ def backend_host_checks(
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             WARN(f"Unable to determine Host: {host_name} available space")
 
@@ -3512,7 +3558,7 @@ def backend_host_checks(
     # outcome). A non-zero fallocate exit (e.g. EOPNOTSUPP on ext2/ext3, FAT, some
     # network filesystems) means the FS cannot back /opt/weka for this upgrade.
     if ( (V("4.4.10.171") <= V(target_version) < V("5.0.0")) or V(target_version) >= V("5.1.0")):
-        INFO("CHECKING FALLOCATE SUPPORT ON /opt/weka ON BACKENDS")
+        INFO("CHECKING FALLOCATE SUPPORT ON /opt/weka ON BACKENDS", check_id="backend-fallocate-support")
         fallocate_cmd = (
             'if ! command -v fallocate >/dev/null 2>&1; then echo "P=nobin"; exit 0; fi; '
             'f=$(sudo mktemp -p /opt/weka .upgrade_fallocate_check.XXXXXX 2>/dev/null); '
@@ -3526,26 +3572,26 @@ def backend_host_checks(
             use_check_output=True,
             ssh_identity=ssh_identity,
         )
-        for host_name, result in results:
+        for host_name, result in per_host(results):
             if result is None:
                 WARN(f"Unable to determine fallocate support on /opt/weka on Host: {host_name}")
             else:
                 fallocate_check(host_name, result)
 
-    INFO("CHECKING WEKA LOGS DIRECTORY SPACE USAGE ON BACKENDS")
+    INFO("CHECKING WEKA LOGS DIRECTORY SPACE USAGE ON BACKENDS", check_id="backend-logs-dir-space")
     results = parallel_execution(
         ssh_bk_hosts,
         ["df -m /opt/weka/logs/ | awk 'NR==2 {print $3, $4}'"],
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             WARN(f"Unable to determine Host: {host_name} available space")
 
     free_space_check_logs(results)
 
-    INFO("CHECKING BACKEND WEKA CONTAINER STATUS ON BACKENDS")
+    INFO("CHECKING BACKEND WEKA CONTAINER STATUS ON BACKENDS", check_id="backend-container-status")
     results = parallel_execution(
         ssh_bk_hosts,
         ["weka local ps -J"],
@@ -3553,27 +3599,27 @@ def backend_host_checks(
         use_json=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             WARN(f"Unable to determine Host: {host_name} WEKA container status")
 
     if results != []:
         weka_container_status(results, weka_version)
 
-    INFO("CHECKING FOR WEKA MOUNTS ON BACKENDS")
+    INFO("CHECKING FOR WEKA MOUNTS ON BACKENDS", check_id="backend-weka-mounts")
     results = parallel_execution(
         ssh_bk_hosts,
         ["sudo mount -t wekafs | awk '{print $1, $2, $3}'"],
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             WARN(f"Unable to determine WEKA mounts on Host: {host_name}")
 
     weka_mounts(results)
 
-    INFO("CHECKING NUMBER OF RUNNING PROTOCOLS ON BACKENDS")
+    INFO("CHECKING NUMBER OF RUNNING PROTOCOLS ON BACKENDS", check_id="backend-protocol-count")
     protocol_host(backend_hosts, s3_enabled, weka_version)
 
     backend_containers = json.loads(
@@ -3581,7 +3627,7 @@ def backend_host_checks(
     )
     backend_ips_set = set([ip for entry in backend_containers for ip in entry["ips"]])
 
-    INFO("CHECKING FOR INVALID ENDPOINT IPS ON BACKENDS")
+    INFO("CHECKING FOR INVALID ENDPOINT IPS ON BACKENDS", check_id="backend-endpoint-ips")
     results = parallel_execution(
         ssh_bk_hosts,
         [
@@ -3590,14 +3636,14 @@ def backend_host_checks(
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             clear_detail()
             WARN(f"Unable to check for invalid endpoint IPs on Host: {host_name}")
         else:
             invalid_endpoints(host_name, result, backend_ips_set)
 
-    INFO("CHECKING FOR MISSING / INVALID JOIN-SECRETS ON BACKENDS")
+    INFO("CHECKING FOR MISSING / INVALID JOIN-SECRETS ON BACKENDS", check_id="backend-join-secrets")
     command = r"""
     container_name=$(weka local ps --no-header -o name | grep -E '(dataserv|drive|compute|frontend)');
     echo -n "{";
@@ -3629,7 +3675,7 @@ def backend_host_checks(
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             WARN(f"Unable to check for missing / invalid join-secrets on Host: {host_name}")
 
@@ -3650,28 +3696,28 @@ def backend_host_checks(
         else:
             GOOD(f"All containers on all hosts have matching secrets")
 
-    INFO("VERIFYING FREE SPACE FOR WEKA TRACES")
+    INFO("VERIFYING FREE SPACE FOR WEKA TRACES", check_id="backend-traces-free-space")
     results = parallel_execution(
         ssh_bk_hosts,
         ["df -BK /opt/weka/traces | awk 'NR==2 {print $2}' | sed s/K$//"],
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             clear_detail()
             WARN(f"Unable to determine Host: {host_name} available trace space")
         else:
             weka_traces_size(host_name, result)
 
-    INFO("VALIDATING CPU INSTRUCTION SET")
+    INFO("VALIDATING CPU INSTRUCTION SET", check_id="backend-cpu-instruction-set")
     results = parallel_execution(
         ssh_bk_hosts,
         [r'grep "\<avx2\>" /proc/cpuinfo'],
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             clear_detail()
             WARN(f"Unable to determine Host: {host_name} CPU instruction set")
@@ -3679,7 +3725,7 @@ def backend_host_checks(
             cpu_instruction_set(host_name, result)
 
     if V("4.3.2") <= V(target_version) < V("4.4.6"):
-        INFO("VALIDATING IPV6")
+        INFO("VALIDATING IPV6", check_id="backend-ipv6")
         results = parallel_execution(
             ssh_bk_hosts,
             ["test -f /proc/net/if_inet6"],
@@ -3687,7 +3733,7 @@ def backend_host_checks(
             use_call=True,
             ssh_identity=ssh_identity,
         )
-        for host_name, result in results:
+        for host_name, result in per_host(results):
             INFO2(f'{" " * 2}Checking IPv6 status on Host: {host_name}:')
             if result == 0:
                 GOOD(f"IPv6 is enabled")
@@ -3695,7 +3741,7 @@ def backend_host_checks(
                 BAD(f"Cannot upgrade WEKA - IPv6 is disabled")
 
     if V("4.2.6") <= V(weka_version) <= V("4.2.10"):
-        INFO("VALIDATING OS KERNEL UPGRADE ELIGIBILITY")
+        INFO("VALIDATING OS KERNEL UPGRADE ELIGIBILITY", check_id="backend-kernel-upgrade-eligibility")
         command = r"""
         OS=$(sudo awk -F= '/^ID=/ {gsub(/"/, "", $2); print $2}' /etc/os-release);
         if [[ $OS == rocky ]]; then
@@ -3715,13 +3761,13 @@ def backend_host_checks(
             use_check_output=True,
             ssh_identity=ssh_identity,
         )
-        for host_name, result in results:
+        for host_name, result in per_host(results):
             if result is None:
                 WARN(f"Unable to validate Host: {host_name} kernel version")
             else:
                 check_os_kernel(host_name, result)
 
-    INFO("VALIDATING ENDPOINT STATUS")
+    INFO("VALIDATING ENDPOINT STATUS", check_id="backend-endpoint-status")
     command = r"""
     if sudo systemctl status falcon-sensor &> /dev/null; then
         echo "P=running"
@@ -3737,13 +3783,13 @@ def backend_host_checks(
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             WARN(f"Unable to validate Host: {host_name} endpoint status")
         else:
             endpoint_status(host_name, result)
 
-    INFO("VERIFYING BACKEND HOST PORT CONNECTIVITY STATUS")
+    INFO("VERIFYING BACKEND HOST PORT CONNECTIVITY STATUS", check_id="backend-port-connectivity")
     api_ports = []
     ips = []
 
@@ -3778,13 +3824,13 @@ def backend_host_checks(
             use_check_output=True,
             ssh_identity=ssh_identity,
         )
-        for host_name, result in results:
+        for host_name, result in per_host(results):
             if result is None:
                 WARN(f"Unable to determine Host: {host_name} port connectivity")
 
         host_port_connectivity(results)
 
-    INFO("CHECKING FOR KNOWN PROBLEMATIC KERNEL ARGUMENTS")
+    INFO("CHECKING FOR KNOWN PROBLEMATIC KERNEL ARGUMENTS", check_id="backend-kernel-arguments")
     command = r"""
         cat /proc/cmdline
     """
@@ -3794,13 +3840,13 @@ def backend_host_checks(
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             WARN(f"Unable to extract kernel arguments from host {host_name}")
         else:
             check_kernel_arguments(host_name, result, target_version)
 
-    INFO("CHECKING FOR SUFFICIENT AVAILABLE MEMORY ON BACKENDS")
+    INFO("CHECKING FOR SUFFICIENT AVAILABLE MEMORY ON BACKENDS", check_id="backend-available-memory")
     # The upgrade sizes this from backend-mode containers only (verifyAvailableMemory
     # counts initialFilteredHosts, which is filtered by IsBackendMode), so take the
     # count from the cluster container list. `weka local ps` also returns protocol
@@ -3813,7 +3859,7 @@ def backend_host_checks(
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is not None:
             available_memory_check(host_name, result, backend_container_count.get(host_name))
         else:
@@ -3821,7 +3867,7 @@ def backend_host_checks(
 
     check_hugepage_max_map_count(ssh_bk_hosts, ssh_identity, target_version, "BACKENDS")
 
-    INFO("VERIFYING CPU FREQUENCY FOR ASSIGNED WEKA CORES")
+    INFO("VERIFYING CPU FREQUENCY FOR ASSIGNED WEKA CORES", check_id="backend-cpu-frequency")
 
     # Map hostnames to their assigned core IDs from the existing backend_hosts list
     host_to_cores = defaultdict(set)
@@ -3840,7 +3886,7 @@ def backend_host_checks(
     if not cpu_results:
         WARN("No CPU frequency data could be retrieved from backend hosts.")
     else:
-        for host_name, result in cpu_results:
+        for host_name, result in per_host(cpu_results):
             if result:
                 # Look up the cores for this specific host
                 assigned_cores = host_to_cores.get(host_name)
@@ -3870,7 +3916,7 @@ def backend_host_checks(
     smb_cluster_hosts = json.loads(output)
 
     if smb_cluster_hosts:
-        INFO("CHECKING WEKA SMB CLUSTER HOST HEALTH AND PATCH STATUS")
+        INFO("CHECKING WEKA SMB CLUSTER HOST HEALTH AND PATCH STATUS", check_id="smb-host-health")
         spinner = Spinner("  Processing Data   ", color=colors.OKCYAN)
         spinner.start()
 
@@ -3955,7 +4001,7 @@ def backend_host_checks(
         }
 
         if len(unique_modes) == 2:
-            INFO("CHECKING FOR UDP / DPDK MIXED NETWORKING")
+            INFO("CHECKING FOR UDP / DPDK MIXED NETWORKING", check_id="udp-dpdk-mixed-networking")
             BAD("WEKA backend processes are in a mix of UDP and DPDK networking modes. " \
                 "This may cause synchronization issues. It is recommended to set the following " \
                 "override before the upgrade: " \
@@ -3966,7 +4012,7 @@ def backend_host_checks(
 
 # client checks
 def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version=None):
-    INFO("CHECKING PASSWORDLESS SSH CONNECTIVITY ON CLIENTS")
+    INFO("CHECKING PASSWORDLESS SSH CONNECTIVITY ON CLIENTS", check_id="client-passwordless-ssh")
     ssh_cl_hosts_dict = [
         host if isinstance(host, dict) else {"name": host} for host in ssh_cl_hosts
     ]
@@ -3977,7 +4023,7 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
         use_call=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is not None:
             ssh_cl_hosts_dict = ssh_check(host_name, result, ssh_cl_hosts_dict)
         else:
@@ -3991,7 +4037,7 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
         BAD(f"Unable to proceed, passwordless SSH not configured on any host")
         sys.exit(1)
 
-    INFO("CHECKING IF OS IS SUPPORTED ON CLIENTS")
+    INFO("CHECKING IF OS IS SUPPORTED ON CLIENTS", check_id="client-os-supported")
     command = r"""
     echo "WEKA_KERNEL=$(uname -r)";
     echo "WEKA_ARCH=$(uname -m)";
@@ -4008,7 +4054,7 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is not None:
             check_os_release(
                 host_name, result, target_version or weka_version, backend=False
@@ -4019,7 +4065,7 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
     run_dpdk25_rdma_import_check(ssh_cl_hosts, ssh_identity, target_version)
 
     if V("4.2.6") <= V(weka_version) <= V("4.2.10"):
-        INFO("VALIDATING OS KERNEL UPGRADE ELIGIBILITY")
+        INFO("VALIDATING OS KERNEL UPGRADE ELIGIBILITY", check_id="client-kernel-upgrade-eligibility")
         command = r"""
         OS=$(sudo awk -F= '/^ID=/ {gsub(/"/, "", $2); print $2}' /etc/os-release);
         if [[ $OS == rocky ]]; then
@@ -4039,13 +4085,13 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
             use_check_output=True,
             ssh_identity=ssh_identity,
         )
-        for host_name, result in results:
+        for host_name, result in per_host(results):
             if result is None:
                 WARN(f"Unable to validate Host: {host_name} kernel version")
             else:
                 check_os_kernel(host_name, result)
 
-    INFO("RUNNING WEB CONNECTIVITY TEST ON CLIENTS")
+    INFO("RUNNING WEB CONNECTIVITY TEST ON CLIENTS", check_id="client-web-connectivity")
     if len(ssh_cl_hosts) != 0:
         results = parallel_execution(
             ssh_cl_hosts,
@@ -4053,7 +4099,7 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
             use_check_output=True,
             ssh_identity=ssh_identity,
         )
-        for host_name, result in results:
+        for host_name, result in per_host(results):
             if result is None:
                 WARN(f"Unable to perform web connectivity check on Host: {host_name}")
 
@@ -4061,33 +4107,33 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
     else:
         GOOD(f"Skipping client checks, no online clients found")
 
-    INFO("CHECKING TIME DIFFERENCE ON CLIENTS")
+    INFO("CHECKING TIME DIFFERENCE ON CLIENTS", check_id="client-time-difference")
     results = parallel_execution(
         ssh_cl_hosts,
         ["date --utc +%s"],
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is not None:
             time_check(host_name, result)
         else:
             WARN(f"Unable to determine time on Host: {host_name}")
 
-    INFO("CHECKING WEKA MOUNT POINTS ON CLIENTS")
+    INFO("CHECKING WEKA MOUNT POINTS ON CLIENTS", check_id="client-mount-points")
     results = parallel_execution(
         ssh_cl_hosts,
         ["sudo mountpoint -qd /weka/ | wc -l"],
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is not None:
             client_mount_check(host_name, result)
         else:
             WARN(f"Unable to determine wekafs mounts on client: {host_name}")
 
-    INFO("CHECKING WEKA AGENT STATUS ON CLIENTS")
+    INFO("CHECKING WEKA AGENT STATUS ON CLIENTS", check_id="client-agent-status")
     results = parallel_execution(
         ssh_cl_hosts,
         [r"""
@@ -4100,13 +4146,13 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
         use_check_output=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is not None:
             weka_agent_check(host_name, result)
         else:
             WARN(f"Unable to determine WEKA agent status on Host: {host_name}")
 
-    INFO("CHECKING WEKA CONTAINER STATUS ON CLIENTS")
+    INFO("CHECKING WEKA CONTAINER STATUS ON CLIENTS", check_id="client-container-status")
     results = parallel_execution(
         ssh_cl_hosts,
         ["weka local ps -J"],
@@ -4114,14 +4160,14 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
         use_json=True,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             WARN(f"Unable to determine Host: {host_name} weka container status")
 
     if results != []:
         weka_container_status(results, weka_version)
 
-    INFO("CHECKING IOMMU STATUS ON CLIENTS")
+    INFO("CHECKING IOMMU STATUS ON CLIENTS", check_id="client-iommu")
     results = parallel_execution(
         ssh_cl_hosts,
         [
@@ -4139,7 +4185,7 @@ def client_hosts_checks(weka_version, ssh_cl_hosts, ssh_identity, target_version
         use_json=False,
         ssh_identity=ssh_identity,
     )
-    for host_name, result in results:
+    for host_name, result in per_host(results):
         if result is None:
             WARN(f"Unable to determine Host: {host_name} IOMMU status")
         elif result.returncode == 0:
@@ -4154,7 +4200,7 @@ def cluster_summary():
     global num_good, num_warn, num_bad
     counts = (num_good, num_warn, num_bad)
     recorded = len(check_results)
-    INFO("CLUSTER SUMMARY:")
+    INFO("CLUSTER SUMMARY:", check_id="cluster-summary")
     GOOD(f"Total Checks Passed: {num_good}")
     WARN(f"Total Warnings: {num_warn}")
     BAD(f"Total Checks Failed: {num_bad}")
@@ -4364,7 +4410,7 @@ def report_intermediate_fsck_requirement(upgrade_hops, target_version):
     intermediate upgrade, so we cannot verify it automatically - emit a failing
     message with the manual steps the customer must perform at the 4.4.x hop.
     """
-    INFO("VERIFYING A CLEAN FSCK COMPLETED SINCE THE LAST UPGRADE")
+    INFO("VERIFYING A CLEAN FSCK COMPLETED SINCE THE LAST UPGRADE", check_id="clean-fsck-intermediate-hop")
     intermediate = next((hop for hop in upgrade_hops if _is_44x(hop)), "4.4.x")
     BAD(
         f"This upgrade path reaches the {target_version} target through an intermediate "
@@ -4399,7 +4445,7 @@ def check_completed_fsck(current_version):
       - the completed FSCK startTime is AFTER the last upgrade time
     Otherwise FAIL -- the upgrade must not be started until a clean FSCK is run.
     """
-    INFO("VERIFYING A CLEAN FSCK COMPLETED SINCE THE LAST UPGRADE")
+    INFO("VERIFYING A CLEAN FSCK COMPLETED SINCE THE LAST UPGRADE", check_id="clean-fsck-since-upgrade")
 
     try:
         fsck_raw = subprocess.check_output(
@@ -4484,7 +4530,7 @@ def check_mixed_accepted_versions():
     no MIXED key, or MIXED is an empty list.
     FAIL when: MIXED is present and non-empty.
     """
-    INFO("VERIFYING NO MIXED ACCEPTED VERSIONS")
+    INFO("VERIFYING NO MIXED ACCEPTED VERSIONS", check_id="mixed-accepted-versions")
     result = subprocess.run(
         ["weka", "debug", "config", "show",
          "clusterInfo.acceptedVersionsPerType", "-J"],
@@ -4530,7 +4576,7 @@ def target_version_check(
     obj_store_enabled,
     multi_org,
 ):
-    INFO("VALIDATING UPGRADE PATH AND KNOWN ISSUES")
+    INFO("VALIDATING UPGRADE PATH AND KNOWN ISSUES", check_id="upgrade-path-known-issues")
 
     def load_upgrade_map(upgrade_path):
         try:
@@ -4798,7 +4844,7 @@ def main():
 
     ssh_identity = args.ssh_identity or None
 
-    INFO("VALIDATING TARGET VERSION")
+    INFO("VALIDATING TARGET VERSION", check_id="target-version")
     try:
         with open(_UPGRADE_PATH_FILE, "r") as f:
             upgrade_map = json.load(f)
