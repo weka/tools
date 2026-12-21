@@ -2280,8 +2280,13 @@ def client_mount_check(host_name, result):
         GOOD(f"No wekafs mounted on /weka for host: {host_name}")
 
 
-def _fmt_mb(mb):
-    return f"{mb / 1024:.2f} GiB" if mb >= 1024 else f"{mb:.0f} MB"
+def _fmt_mb(mb, round_up=False):
+    # round_up: never understate an amount the operator must free.
+    import math
+    if mb >= 1024:
+        gib = math.ceil(mb * 100 / 1024) / 100 if round_up else mb / 1024
+        return f"{gib:.2f} GiB"
+    return f"{math.ceil(mb) if round_up else round(mb)} MB"
 
 
 def free_space_check_data(results):
@@ -2315,17 +2320,25 @@ def free_space_check_data(results):
 
         for mount, (avail_mb, containers) in sorted(filesystems.items()):
             largest, largest_mb = max(containers, key=lambda c: c[1])
-            needed_mb = largest_mb * 1.5
+            # df reports whole MB and the product needs avail strictly above
+            # 1.5x, so the smallest passing avail is floor(1.5x) + 1.
+            min_avail_mb = int(largest_mb * 1.5) + 1
+            if abs(avail_mb - min_avail_mb) < 21:
+                # Within 0.02 GiB, GiB rounding could contradict the verdict; show exact MB.
+                free_str, need_str = f"{avail_mb} MB", f"{min_avail_mb} MB"
+            else:
+                free_str, need_str = _fmt_mb(avail_mb), _fmt_mb(min_avail_mb, round_up=True)
             detail = (
-                f"{_fmt_mb(avail_mb)} free, needs > {_fmt_mb(needed_mb)} "
+                f"{free_str} free, needs at least {need_str} "
                 f"(1.5x largest container data dir: {largest})"
             )
-            if avail_mb > needed_mb:
+            if avail_mb >= min_avail_mb:
                 GOOD(f"Host: {host_name} {mount}: {detail}")
             else:
+                shortfall_mb = min_avail_mb - avail_mb
                 WARN(
                     f"Host: {host_name} {mount}: {detail}; "
-                    f"free up ~{_fmt_mb(needed_mb - avail_mb)} for upgrade"
+                    f"free up at least {_fmt_mb(shortfall_mb, round_up=True)} for upgrade"
                 )
 
 
