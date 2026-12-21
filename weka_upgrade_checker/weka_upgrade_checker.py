@@ -136,7 +136,7 @@ def _ssh_targets(host):
     return targets
 
 
-pg_version = "1.14.5"
+pg_version = "1.14.6"
 known_issues_file = "known_issues.json"
 
 log_file_path = os.path.abspath("./weka_upgrade_checker.log")
@@ -2280,52 +2280,53 @@ def client_mount_check(host_name, result):
         GOOD(f"No wekafs mounted on /weka for host: {host_name}")
 
 
-def free_space_check_data(results):
-    # Mirror the product's per-container upgrade preflight (agent
-    # ensure_available_space): a host passes only if EVERY container data
-    # directory has at least 1.5x its own size available on its partition.
-    # Evaluated per container, never summed across containers -- the product does
-    # the same, so containers sharing a partition can each pass here while their
-    # combined need exceeds the free space. Each host's result holds one
-    # "<container>:<avail_mb>:<used_mb>" line per running container.
-    containers_by_host = {}
+def _fmt_mb(mb):
+    return f"{mb / 1024:.2f} GiB" if mb >= 1024 else f"{mb:.0f} MB"
 
+
+def free_space_check_data(results):
+    # The product's upgrade preflight (agent ensure_available_space) passes a
+    # container only if its data dir's filesystem has MORE than 1.5x the dir's
+    # size available. It is evaluated per container, never summed, so for
+    # containers sharing a filesystem only the largest one decides the outcome.
+    # Report once per filesystem: free space vs 1.5x the largest container on it.
+    # Each host's result holds one "<container>:<used_mb>:<avail_mb>:<mount>"
+    # line per running container.
     for host_name, result in results:
         if result is None:
             continue
+
+        filesystems = {}  # mount -> (avail_mb, [(name, used_mb), ...])
         for line in str(result).splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
-                name, avail_mb, used_mb = line.split(":")
-                avail_mb, used_mb = int(avail_mb), int(used_mb)
+                name, used_mb, avail_mb, mount = line.split(":", 3)
+                used_mb, avail_mb = int(used_mb), int(avail_mb)
             except ValueError:
                 WARN(f"Could not parse space data for host: {host_name}")
                 continue
-            containers_by_host.setdefault(host_name, []).append((name, avail_mb, used_mb))
+            filesystems.setdefault(mount, (avail_mb, []))[1].append((name, used_mb))
 
-    for host_name, containers in containers_by_host.items():
-        if not containers:
-            WARN(f"Insufficient data for host: {host_name}")
+        if not filesystems:
+            WARN(f"Host: {host_name}: no container data dirs found to space-check")
             continue
 
-        shortfalls = []
-        for name, avail_mb, used_mb in containers:
-            free_capacity_needed = used_mb * 1.5
-            if free_capacity_needed > avail_mb:
-                shortfalls.append(
-                    f"container '{name}': free up ~{(free_capacity_needed - avail_mb) / 1024:.3f}G"
-                )
-
-        if shortfalls:
-            # A heuristic: the NDU checks free space with the agent's own rule and can pass a host this flags.
-            WARN(
-                f"Host: {host_name} does not have enough free capacity for upgrade "
-                f"(needs 1.5x each container's data dir size free): {'; '.join(shortfalls)}"
+        for mount, (avail_mb, containers) in sorted(filesystems.items()):
+            largest, largest_mb = max(containers, key=lambda c: c[1])
+            needed_mb = largest_mb * 1.5
+            detail = (
+                f"{_fmt_mb(avail_mb)} free, needs > {_fmt_mb(needed_mb)} "
+                f"(1.5x largest container data dir: {largest})"
             )
-        else:
-            GOOD(f"Host: {host_name} has adequate free space")
+            if avail_mb > needed_mb:
+                GOOD(f"Host: {host_name} {mount}: {detail}")
+            else:
+                WARN(
+                    f"Host: {host_name} {mount}: {detail}; "
+                    f"free up ~{_fmt_mb(needed_mb - avail_mb)} for upgrade"
+                )
 
 
 def free_space_check_logs(results):
@@ -3463,10 +3464,13 @@ def backend_host_checks(
     #     getAvailableDiskSpace(container.dataDirectory) > getDirectorySize(...) * 1.5
     #
     # It takes ONE container name, so the product checks each container on its own and
-    # never sums containers sharing a partition. free_space_check_data deliberately
-    # reproduces that, so this check predicts what the product's preflight will do
-    # rather than what will actually fit. Apparent size (du --apparent-size) matches
-    # getDirectorySize; df on the dir's own partition matches getAvailableDiskSpace.
+    # never sums containers sharing a filesystem. free_space_check_data groups containers
+    # by the filesystem their data dir is on (usually just /opt/weka) and checks that
+    # filesystem's free space against 1.5x the largest container on it -- the same
+    # outcome as the per-container rule, reported once. Apparent size
+    # (du --apparent-size) matches getDirectorySize; df on the dir matches
+    # getAvailableDiskSpace. The mount point is printed last (and re-joined from $6..NF)
+    # so a mount path containing spaces still parses.
     #
     # The container list comes from `weka local ps` rather than from walking
     # /opt/weka/data. That directory also holds runtime, dependency and staged-upgrade
@@ -3489,8 +3493,8 @@ def backend_host_checks(
         f'd="{container_dir}"; '
         '[ -d "$d" ] || continue; '
         "used=$(sudo du -sm --apparent-size \"$d\" 2>/dev/null | awk '{print $1}'); "
-        "avail=$(df -Pm \"$d\" 2>/dev/null | awk 'NR==2 {print $4}'); "
-        '[ -n "$avail" ] && [ -n "$used" ] && echo "$name:$avail:$used"; '
+        "fs=$(df -Pm \"$d\" 2>/dev/null | awk 'NR==2 {m=$6; for (i=7; i<=NF; i++) m=m \" \" $i; print $4 \":\" m}'); "
+        '[ -n "$fs" ] && [ -n "$used" ] && echo "$name:$used:$fs"; '
         "done"
     )
 
