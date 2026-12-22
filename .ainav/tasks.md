@@ -39,6 +39,11 @@ An entry in `bios_tool/bios_settings.yml` under vendor â†’ CPU (`AMD`/`Intel`) â
 Identical models share one block via a YAML anchor (see the Supermicro `ASG-1115S-NE316R`
 entries). Format of the other config files: `bios_tool/README.md`.
 
+## Release the repo
+
+Automatic: `.github/workflows/release.yaml` cuts `YYYY-MM-DD[-N]` on push to `master`; the
+commit types that skip a release are listed there.
+
 ## Release the upgrade checker
 
 Every PR touching it: bump `version.txt` and `pg_version` together, rebuild the binary on the
