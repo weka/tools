@@ -1,0 +1,45 @@
+default_install_hook_types: [pre-commit, commit-msg]
+
+repos:
+- repo: https://github.com/pre-commit/pre-commit-hooks
+  rev: v5.0.0
+  hooks:
+    - id: check-json
+    - id: check-yaml
+    - id: check-toml
+    - id: check-merge-conflict
+    - id: check-case-conflict
+
+- repo: https://github.com/PyCQA/flake8
+  rev: 7.1.1
+  hooks:
+    - id: flake8
+      # Errors only (syntax, undefined names): the tree predates any style rules.
+      args: ['--select=E9,F63,F7,F82']
+      # Bash scripts despite the .py suffix; bash-syntax-misnamed covers them.
+      exclude: ^prodiags/testbank/.*\.py$
+
+- repo: https://github.com/psf/black
+  rev: 24.10.0
+  hooks:
+    - id: black
+      files: ^topics/snapshots/locator-info/
+      args: [--config=topics/snapshots/locator-info/pyproject.toml]
+
+- repo: local
+  hooks:
+    - id: bash-syntax
+      name: bash -n
+      entry: bash -c 'rc=0; for f; do bash -n "$f" || rc=1; done; exit $rc' --
+      language: system
+      types: [shell]
+    - id: bash-syntax-misnamed
+      name: bash -n (prodiags .py)
+      entry: bash -c 'rc=0; for f; do bash -n "$f" || rc=1; done; exit $rc' --
+      language: system
+      files: ^prodiags/testbank/.*\.py$
+    - id: commit-msg
+      name: commit message (CLAUDE.md "Commit messages")
+      entry: python3 .github/scripts/check_commit_msg.py
+      language: system
+      stages: [commit-msg]

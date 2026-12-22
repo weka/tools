@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            .github
+            .pre-commit-config.yaml
+      - name: Release unless every commit since the last release is docs/test/ci/chore/style/build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Measured from the last release, not the push, so a failed or superseded run is caught up.
+          if last="$(gh release view --json tagName --jq .tagName 2>/dev/null)"; then
+            range="$last..$GITHUB_SHA"
+          else
+            range="$GITHUB_SHA -1"
+          fi
+          subjects="$(git log --format=%s $range)"
+          releasable="$(grep -Ev '^(docs|test|ci|chore|style|build)(\([^)]*\))?: ' <<<"$subjects" || true)"
+          if [ -z "$releasable" ]; then
+            echo "no releasable commits in $range"
+            exit 0
+          fi
+          echo "releasable commits:"
+          echo "$releasable"
+
+          today="$(date -u +%Y-%m-%d)"
+          tag="$today"
+          n=1
+          while git rev-parse -q --verify "refs/tags/$tag" >/dev/null; do
+            n=$((n + 1))
+            tag="$today-$n"
+          done
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes --latest
