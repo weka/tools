@@ -1,15 +1,14 @@
 # What is this?
 
-This is a script with a set of tests to determine the viability of upgrading
-WEKA in a customer environment. It is designed to test known conditions and
-return a go/no-go result
+Field tools for installing and running WEKA: pre-install, install, post-install and
+diagnostic scripts. The upgrade checker moved to `weka/weka_upgrade_checker` and ships in
+`weka/wekatools`; `weka_upgrade_checker/` here only points there.
 
 ## Navigation (.ainav)
 
-Read `.ainav/index.md` first: it maps every directory and links the two topic
-files (`upgrade-checker.md`: which function runs each check and the data files
-it reads; `tasks.md`: where a new check, known issue, upgrade path or supported
-OS goes). Max 2 hops. Fall back to grep/read only when it isn't enough.
+Read `.ainav/index.md` first: it maps every directory and links the topic file
+(`tasks.md`: where a new wekachecker check or bios_tool server model goes, and
+how the repo releases). Max 2 hops. Fall back to grep/read only when it isn't enough.
 
 ## Guidelines
 
@@ -20,9 +19,8 @@ whole value is accuracy. A stale map routes the next session to the wrong file
 with full confidence — worse than no map at all.
 
 It carries a one-line purpose for each top-level file and directory, the facts
-that would otherwise cost a search to recover (which function runs each
-upgrade-checker check, which JSON file holds paths, known issues and supported
-OSes, and every file a new check or release must touch), and the conventions
+that would otherwise cost a search to recover (which workload directory a
+wekachecker check goes in, and every file a new check or release must touch), and the conventions
 that live in no single file.
 
 Update it in the same change that invalidates it — a file moved, a module added,
@@ -115,7 +113,7 @@ omission, a workaround whose reason isn't visible in the diff. Do not comment
 what the code already says.
 
 The comment on the MTU pipeline's `if` (vs. `&&`) in `backend_host_checks`, in
-the upgrade checker, is the bar — it carries information the reader cannot
+weka/weka_upgrade_checker, is the bar — it carries information the reader cannot
 recover from the code.
 
 The test is what happens when the code is wrong. Comment what fails *silently*,
@@ -161,23 +159,4 @@ Format touched files in `topics/snapshots/locator-info/` with `black` (its
  - Minimise amount of text and prefer concise outputs
  - Attempt to preserve references to internal Jira references
 
-All source files live in the `weka_upgrade_checker/` subdirectory, not the
-repo root.
-
 Branch off `master`; never commit directly to `master`.
-
-As part of every PR:
-
- - Bump the version string in `weka_upgrade_checker/version.txt`. Use a patch
-   bump (e.g. 1.12.8 -> 1.12.9) unless told otherwise.
- - Bump the `pg_version` in `weka_upgrade_checker/weka_upgrade_checker.py` to
-   match that in version.txt
- - Compile the `weka_upgrade_checker.py` on host 172.29.5.93 -- scp the
-   weka_upgrade_checker.py file to root@172.29.5.93:, ssh into 172.29.5.93 and
-   run the buildit.sh script. Transfer the compiled file, at
-   root@172.29.5.93:~/dist/weka_upgrade_checker to your local branch, and
-   commit it (the binary is git-tracked).
- - Do NOT build locally with `weka_upgrade_checker/pyinstall.sh` -- it differs
-   from the host's `buildit.sh` (system python + tarball vs. python3.8 venv)
-   and produces a mismatched binary. The remote host is the only sanctioned
-   build path.

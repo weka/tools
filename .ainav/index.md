@@ -7,14 +7,13 @@ truth; usage lives in each directory's `README.md`.
 
 | Area | Entry | When to use |
 |------|-------|-------------|
-| Upgrade checker | [upgrade-checker.md](upgrade-checker.md) | Which function runs a check; the data files it reads |
-| **Tasks** | [tasks.md](tasks.md) | Add a check, known issue, upgrade path or supported OS; release a version |
+| **Tasks** | [tasks.md](tasks.md) | Add a wekachecker check or a bios_tool server model; release the repo |
 | Usage | `README.md`, `<dir>/README.md` | Install flow, per-tool usage |
 
 ## Repository layout
 
 ```
-weka_upgrade_checker/   pre-upgrade go/no-go checker: one script + JSON data + built binary (see upgrade-checker.md)
+weka_upgrade_checker/   moved to weka/weka_upgrade_checker; the script left here only says so
 install/                cluster install: wekachecker, wekadeploy.sh, wekaconfig, wekanetperf, weka_hvt,
                         resources_generator.py; scripts.d/ holds wekachecker's per-role check scripts
 preinstall/             before install: NIC/port/kernel/PCI scripts; sbr-config/ source-based routing
@@ -28,7 +27,7 @@ utils/                  standalone helpers (core alignment, NUMA, rolling reboot
 .pre-commit-config.yaml syntax hooks + commit-msg hook; `pre-commit install` once per clone
 SPECS/wekatools.spec    RPM spec; `make` packs the tree (minus tar_excludes.txt) into an RPM
 _config.yml, CNAME      GitHub Pages site for the repo
-CLAUDE.md               agent rules and the upgrade-checker PR checklist
+CLAUDE.md               agent rules
 ```
 
 ## Tooling
